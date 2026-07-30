@@ -827,7 +827,6 @@ class RenameModal extends Modal {
     // 单击选中主文件名（不含扩展名）
     const ext = extname(this.oldName);
     const stem = this.oldName.slice(0, -ext.length);
-    inputEl.addEventListener('click', () => inputEl.setSelectionRange(0, stem.length));
     // Enter 确认 / Escape 取消
     inputEl.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') { e.preventDefault(); this.doRename(inputEl.value); }
@@ -835,7 +834,7 @@ class RenameModal extends Modal {
     });
     // 自动聚焦（用 requestAnimationFrame 等 Modal 完全渲染完成）
     requestAnimationFrame(() => {
-      requestAnimationFrame(() => { inputEl.focus(); inputEl.setSelectionRange(0, stem.length); });
+      requestAnimationFrame(() => { inputEl.focus(); });
     });
 
     // 按钮行
@@ -1166,6 +1165,13 @@ class DriveExplorerView extends ItemView {
     this.containerEl.addEventListener('keydown', (e) => {
       if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); this.goBack(); return; }
       if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); this.goForward(); return; }
+      if (e.key === 'F2' && this.selectedPaths.size > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        const targetPath = [...this.selectedPaths][0];
+        this.renameItem({ name: basename(targetPath), path: targetPath });
+        return;
+      }
       var isInput = e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA';
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC' && !isInput && this.selectedPaths.size > 0) {
         e.preventDefault();
@@ -1417,6 +1423,7 @@ class DriveExplorerView extends ItemView {
       try { names = readdirSync(dir, { encoding: 'utf8' }); } catch { return; }
       for (const name of names) {
         if (name === '.' || name === '..') continue;
+        if (name.startsWith('~$')) continue; // 跳过 Office 临时文件
         const fp = join(dir, name);
         try {
           const s = statSync(fp);
@@ -1471,6 +1478,7 @@ class DriveExplorerView extends ItemView {
         return;
       }
       for (const name of names) {
+        if (name.startsWith('~$')) continue; // 跳过 Office 临时文件
         try {
           const fp = join(this.currentPath, name);
           const s = statSync(fp);
@@ -2534,7 +2542,13 @@ module.exports = class DriveOpenerPlugin extends Plugin {
       .de-list { padding: 4px 0; overflow-y: auto; }
       .de-item { display: flex; align-items: center; gap: 8px; padding: 5px 16px; cursor: pointer; border-radius: 3px; user-select: none; }
       .de-item:hover { background: var(--background-modifier-hover); }
-      .de-item.selected { background: var(--text-accent-hover, var(--interactive-accent-hover)) !important; color: var(--text-on-accent, var(--text-normal)); }
+      .de-item.selected {
+        background: linear-gradient(135deg, rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.20) 0%, rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.08) 40%, rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.15) 100%) !important;
+        color: var(--text-normal);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 0 1px rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.18), inset 3px 0 0 var(--interactive-accent);
+        border-radius: 8px;
+        transition: background 0.15s ease, box-shadow 0.15s ease;
+      }
       .de-item.de-dragging { opacity: 0.5; }
       .de-item.de-drag-over { outline: 2px solid var(--interactive-accent); outline-offset: -2px; background: var(--background-modifier-hover); }
       .de-item.band-hover { background: rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.25) !important; }
