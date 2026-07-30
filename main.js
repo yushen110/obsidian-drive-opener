@@ -2545,7 +2545,7 @@ module.exports = class DriveOpenerPlugin extends Plugin {
       .de-item.selected {
         background: linear-gradient(135deg, rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.20) 0%, rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.08) 40%, rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.15) 100%) !important;
         color: var(--text-normal);
-        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 0 1px rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.18), inset 3px 0 0 var(--interactive-accent);
+        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 0 1px rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.18);
         border-radius: 8px;
         transition: background 0.15s ease, box-shadow 0.15s ease;
       }
