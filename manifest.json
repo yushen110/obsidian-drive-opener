@@ -4,6 +4,7 @@
   "version": "1.1.0",
   "minAppVersion": "0.15.0",
   "description": "在左侧边栏添加文件夹图标，一键打开电脑上的文件夹",
-  "author": "User",
+  "author": "yushen110",
+  "authorUrl": "https://github.com/yushen110",
   "isDesktopOnly": true
 }
