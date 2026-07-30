@@ -1092,7 +1092,6 @@ class DriveExplorerView extends ItemView {
     this._banding = false;
     this._bandStartY = 0;
     this._bandContainer = null;
-    this._bandEl = null;
     this._bandSelection = null;     // Set<string> 框选过程中临时选中的路径
     this._bandBaseSelection = null; // Set<string> 框选开始前的选择快照
     this._bandOnMove = null;        // document mousemove 监听引用（用于清理）
@@ -1631,7 +1630,6 @@ class DriveExplorerView extends ItemView {
     this._bandStartY = e.clientY;
     this._bandBaseSelection = new Set(this.selectedPaths);
     this._banding = false; // 还未激活，等移动 > 5px 再激活
-    this._bandEl = null;
     this._bandSelection = new Set();
 
     this._bandOnMove = (ev) => this._bandMove(ev);
@@ -1654,11 +1652,6 @@ class DriveExplorerView extends ItemView {
     if (!this._banding) {
       if (dy < 5) return; // 阈值 5px，防止误触
       this._banding = true;
-      // 创建选框 DOM
-      const bandEl = document.createElement('div');
-      bandEl.className = 'de-rubber-band';
-      listContainer.appendChild(bandEl);
-      this._bandEl = bandEl;
       // 保存当前选择快照（如果是 Ctrl+拖拽模式，用来取反）
       if (!e.ctrlKey && !e.metaKey) {
         // 非 Ctrl 模式：空白开始，清空之前的选择
@@ -1666,13 +1659,6 @@ class DriveExplorerView extends ItemView {
         this._bandBaseSelection.clear();
       }
     }
-
-    // 更新选框位置
-    const rect = listContainer.getBoundingClientRect();
-    const top = Math.min(this._bandStartY, e.clientY) - rect.top;
-    const bandHeight = Math.abs(e.clientY - this._bandStartY);
-    this._bandEl.style.top = top + 'px';
-    this._bandEl.style.height = Math.max(bandHeight, 4) + 'px';
 
     // 计算哪些文件被框选
     const bandMinY = Math.min(this._bandStartY, e.clientY);
@@ -1716,11 +1702,6 @@ class DriveExplorerView extends ItemView {
       item.classList.remove('band-hover');
     }
 
-    // 清理选框 DOM
-    if (this._bandEl && this._bandEl.parentNode) {
-      this._bandEl.parentNode.removeChild(this._bandEl);
-    }
-
     if (this._banding) {
       // 提交最终选择
       if (this._bandSelection && this._bandSelection.size > 0) {
@@ -1733,7 +1714,6 @@ class DriveExplorerView extends ItemView {
 
     // 重置状态
     this._banding = false;
-    this._bandEl = null;
     this._bandContainer = null;
     this._bandSelection = null;
     this._bandBaseSelection = null;
@@ -1754,17 +1734,12 @@ class DriveExplorerView extends ItemView {
       for (const item of this._bandContainer.querySelectorAll('.de-item.band-hover')) {
         item.classList.remove('band-hover');
       }
-      // 移除选框
-      if (this._bandEl && this._bandEl.parentNode) {
-        this._bandEl.parentNode.removeChild(this._bandEl);
-      }
     }
     // 恢复之前的选择
     if (this._bandBaseSelection) {
       this.selectedPaths = new Set(this._bandBaseSelection);
     }
     this._banding = false;
-    this._bandEl = null;
     this._bandContainer = null;
     this._bandSelection = null;
     this._bandBaseSelection = null;
@@ -2552,7 +2527,6 @@ module.exports = class DriveOpenerPlugin extends Plugin {
       .de-item.de-dragging { opacity: 0.5; }
       .de-item.de-drag-over { outline: 2px solid var(--interactive-accent); outline-offset: -2px; background: var(--background-modifier-hover); }
       .de-item.band-hover { background: rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.25) !important; }
-      .de-rubber-band { position: absolute; left: 2px; right: 2px; background: rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.10); border: 1px solid var(--interactive-accent); border-radius: 2px; pointer-events: none; z-index: 50; }
       .de-icon { font-size: 16px; line-height: 1; flex-shrink: 0; width: 22px; text-align: center; }
       .de-thumb { width: 32px; height: 32px; object-fit: cover; border-radius: 3px; flex-shrink: 0; }
       .de-name { font-size: 14px; color: var(--text-normal); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
