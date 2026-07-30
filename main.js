@@ -1088,6 +1088,16 @@ class DriveExplorerView extends ItemView {
     this.showPreview = false;
     this.previewFilePath = null;
     this.thumbnails = new Map(); // path -> base64 thumbnail cache
+    // 框选（rubber band）状态
+    this._banding = false;
+    this._bandStartY = 0;
+    this._bandContainer = null;
+    this._bandEl = null;
+    this._bandSelection = null;     // Set<string> 框选过程中临时选中的路径
+    this._bandBaseSelection = null; // Set<string> 框选开始前的选择快照
+    this._bandOnMove = null;        // document mousemove 监听引用（用于清理）
+    this._bandOnUp = null;          // document mouseup 监听引用（用于清理）
+    this._suppressClick = false;    // 阻止框选后触发的空白区 click
   }
 
   getViewType() { return VIEW_TYPE; }
@@ -1126,6 +1136,8 @@ class DriveExplorerView extends ItemView {
     });
     this.registerMouseButtons();
     this.registerKeyboardShortcuts();
+    // 框选：空白处 mousedown 启动
+    this.containerEl.addEventListener('mousedown', (e) => this._bandMouseDown(e));
     // 用 Obsidian Scope 注册 F2（比 DOM keydown 优先级更高，能拦截 Obsidian 内置命令）
     if (this.scope) {
       this.scope.register([], 'F2', (evt) => {
@@ -1189,6 +1201,12 @@ class DriveExplorerView extends ItemView {
       if ((e.key === 'Delete' || e.key === 'Del') && this.selectedPaths.size > 0) {
         e.preventDefault();
         this.deleteToRecycle({ path: [...this.selectedPaths][0] });
+        return;
+      }
+      if (e.key === 'Escape' && this._banding) {
+        e.preventDefault();
+        this._bandCancel();
+        this.render();
         return;
       }
     });
@@ -1364,6 +1382,7 @@ class DriveExplorerView extends ItemView {
     this.slideDir = null;
 
     list.addEventListener('click', (e) => {
+      if (this._suppressClick) { this._suppressClick = false; return; }
       if (e.target === list || e.target === listContainer) {
         this.selectedPaths.clear();
         this.previewFilePath = null;
@@ -1592,6 +1611,165 @@ class DriveExplorerView extends ItemView {
     });
   }
 
+  /* =============================================================== */
+  /*  框选（Rubber Band Selection）                                     */
+  /* =============================================================== */
+
+  _bandMouseDown(e) {
+    // 仅左键 + 空白区域
+    if (e.button !== 0) return;
+    const listContainer = this.containerEl.querySelector('.de-list-container');
+    if (!listContainer) return;
+    // 必须点击在空白区（非 .de-item、非按钮、非输入框、非预览面板）
+    if (e.target.closest('.de-item, .de-nav-btn, .de-search-input, .de-path, .de-header, .de-header-actions, .de-drive-card, .de-preview-panel')) return;
+    // 排除滚动条点击（overflow:auto 容器右侧滚动条区域）
+    const cr = listContainer.getBoundingClientRect();
+    const scrollbarW = listContainer.offsetWidth - listContainer.clientWidth;
+    if (scrollbarW > 0 && e.clientX > cr.right - scrollbarW - 2) return;
+
+    this._bandContainer = listContainer;
+    this._bandStartY = e.clientY;
+    this._bandBaseSelection = new Set(this.selectedPaths);
+    this._banding = false; // 还未激活，等移动 > 5px 再激活
+    this._bandEl = null;
+    this._bandSelection = new Set();
+
+    this._bandOnMove = (ev) => this._bandMove(ev);
+    this._bandOnUp = (ev) => {
+      this._bandEnd(ev);
+      document.removeEventListener('mousemove', this._bandOnMove);
+      document.removeEventListener('mouseup', this._bandOnUp);
+      this._bandOnMove = null;
+      this._bandOnUp = null;
+    };
+    document.addEventListener('mousemove', this._bandOnMove);
+    document.addEventListener('mouseup', this._bandOnUp);
+  }
+
+  _bandMove(e) {
+    const listContainer = this._bandContainer;
+    if (!listContainer) return;
+    const dy = Math.abs(e.clientY - this._bandStartY);
+
+    if (!this._banding) {
+      if (dy < 5) return; // 阈值 5px，防止误触
+      this._banding = true;
+      // 创建选框 DOM
+      const bandEl = document.createElement('div');
+      bandEl.className = 'de-rubber-band';
+      listContainer.appendChild(bandEl);
+      this._bandEl = bandEl;
+      // 保存当前选择快照（如果是 Ctrl+拖拽模式，用来取反）
+      if (!e.ctrlKey && !e.metaKey) {
+        // 非 Ctrl 模式：空白开始，清空之前的选择
+        this.selectedPaths.clear();
+        this._bandBaseSelection.clear();
+      }
+    }
+
+    // 更新选框位置
+    const rect = listContainer.getBoundingClientRect();
+    const top = Math.min(this._bandStartY, e.clientY) - rect.top;
+    const bandHeight = Math.abs(e.clientY - this._bandStartY);
+    this._bandEl.style.top = top + 'px';
+    this._bandEl.style.height = Math.max(bandHeight, 4) + 'px';
+
+    // 计算哪些文件被框选
+    const bandMinY = Math.min(this._bandStartY, e.clientY);
+    const bandMaxY = Math.max(this._bandStartY, e.clientY);
+    const items = listContainer.querySelectorAll('.de-item');
+
+    // 遍历所有 item，用 getBoundingClientRect 检测垂直重叠
+    const inBand = new Set();
+    for (const item of items) {
+      const itemRect = item.getBoundingClientRect();
+      if (itemRect.bottom > bandMinY && itemRect.top < bandMaxY) {
+        item.classList.add('band-hover');
+        const path = item.dataset.path;
+        if (path) inBand.add(path);
+      } else {
+        item.classList.remove('band-hover');
+      }
+    }
+
+    this._bandSelection = inBand;
+
+    // 实时更新 selectedPaths
+    if (e.ctrlKey || e.metaKey) {
+      // Ctrl 模式：baseSelection 为基础，框内的取反
+      this.selectedPaths = new Set(this._bandBaseSelection);
+      for (const p of this._bandSelection) {
+        if (this.selectedPaths.has(p)) this.selectedPaths.delete(p);
+        else this.selectedPaths.add(p);
+      }
+    } else {
+      this.selectedPaths = new Set(this._bandSelection);
+    }
+  }
+
+  _bandEnd(e) {
+    const listContainer = this._bandContainer;
+    if (!listContainer) return;
+
+    // 移除高亮 class
+    for (const item of listContainer.querySelectorAll('.de-item.band-hover')) {
+      item.classList.remove('band-hover');
+    }
+
+    // 清理选框 DOM
+    if (this._bandEl && this._bandEl.parentNode) {
+      this._bandEl.parentNode.removeChild(this._bandEl);
+    }
+
+    if (this._banding) {
+      // 提交最终选择
+      if (this._bandSelection && this._bandSelection.size > 0) {
+        this.previewFilePath = [...this._bandSelection][0];
+      }
+      // 阻止接下来可能触发的空白区 click（会清空选择）
+      this._suppressClick = true;
+      this.render();
+    }
+
+    // 重置状态
+    this._banding = false;
+    this._bandEl = null;
+    this._bandContainer = null;
+    this._bandSelection = null;
+    this._bandBaseSelection = null;
+  }
+
+  _bandCancel() {
+    // 移除 document 级监听（防止内存泄漏）
+    if (this._bandOnMove) {
+      document.removeEventListener('mousemove', this._bandOnMove);
+      this._bandOnMove = null;
+    }
+    if (this._bandOnUp) {
+      document.removeEventListener('mouseup', this._bandOnUp);
+      this._bandOnUp = null;
+    }
+    if (this._bandContainer) {
+      // 移除高亮
+      for (const item of this._bandContainer.querySelectorAll('.de-item.band-hover')) {
+        item.classList.remove('band-hover');
+      }
+      // 移除选框
+      if (this._bandEl && this._bandEl.parentNode) {
+        this._bandEl.parentNode.removeChild(this._bandEl);
+      }
+    }
+    // 恢复之前的选择
+    if (this._bandBaseSelection) {
+      this.selectedPaths = new Set(this._bandBaseSelection);
+    }
+    this._banding = false;
+    this._bandEl = null;
+    this._bandContainer = null;
+    this._bandSelection = null;
+    this._bandBaseSelection = null;
+  }
+
   getIcon(name) {
     const map = {
       '.md': '📝',  '.txt': '📄',  '.pdf': '📕',
@@ -1668,6 +1846,7 @@ class DriveExplorerView extends ItemView {
     this.historyIndex = this.history.length - 1;
     this.currentPath = path;
     this.searchQuery = '';
+    this._bandCancel();
     this.selectedPaths.clear();
     this.previewFilePath = null;
     this._dragSourcePaths = null; // 导航时清理拖拽状态
@@ -1683,7 +1862,8 @@ class DriveExplorerView extends ItemView {
       this.historyIndex = this.history.length - 1;
       this.currentPath = p;
       this.searchQuery = '';
-        this.selectedPaths.clear();
+      this._bandCancel();
+      this.selectedPaths.clear();
       this.previewFilePath = null;
       this.render();
     }
@@ -1695,7 +1875,8 @@ class DriveExplorerView extends ItemView {
       this.historyIndex--;
       this.currentPath = this.history[this.historyIndex];
       this.searchQuery = '';
-        this.selectedPaths.clear();
+      this._bandCancel();
+      this.selectedPaths.clear();
       this.previewFilePath = null;
       this._dragSourcePaths = null;
       this.render();
@@ -1708,7 +1889,8 @@ class DriveExplorerView extends ItemView {
       this.historyIndex++;
       this.currentPath = this.history[this.historyIndex];
       this.searchQuery = '';
-        this.selectedPaths.clear();
+      this._bandCancel();
+      this.selectedPaths.clear();
       this.previewFilePath = null;
       this._dragSourcePaths = null;
       this.render();
@@ -2369,6 +2551,8 @@ module.exports = class DriveOpenerPlugin extends Plugin {
       }
       .de-item.de-dragging { opacity: 0.5; }
       .de-item.de-drag-over { outline: 2px solid var(--interactive-accent); outline-offset: -2px; background: var(--background-modifier-hover); }
+      .de-item.band-hover { background: rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.25) !important; }
+      .de-rubber-band { position: absolute; left: 2px; right: 2px; background: rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.10); border: 1px solid var(--interactive-accent); border-radius: 2px; pointer-events: none; z-index: 50; }
       .de-icon { font-size: 16px; line-height: 1; flex-shrink: 0; width: 22px; text-align: center; }
       .de-thumb { width: 32px; height: 32px; object-fit: cover; border-radius: 3px; flex-shrink: 0; }
       .de-name { font-size: 14px; color: var(--text-normal); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
