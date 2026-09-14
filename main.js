@@ -1,5 +1,5 @@
 const { Plugin, ItemView, Menu, Notice, MarkdownView, Modal, Setting, TFile, TFolder } = require('obsidian');
-const { readdirSync, statSync, existsSync, copyFileSync, renameSync, unlinkSync, rmdirSync, mkdirSync, readFileSync, writeFileSync, createReadStream } = require('fs');
+const { readdirSync, statSync, lstatSync, existsSync, copyFileSync, renameSync, unlinkSync, rmdirSync, mkdirSync, readFileSync, writeFileSync, createReadStream, openSync, readSync, closeSync } = require('fs');
 const { join, dirname, extname, basename, resolve } = require('path');
 const { exec, execSync, spawn } = require('child_process');
 const os = require('os');
@@ -67,7 +67,8 @@ function safeDestPath(srcPath, destDir) {
     dest = join(destDir, `${base} (${i})${ext}`);
     if (!existsSync(dest)) return dest;
   }
-  return join(destDir, `${base} (${Date.now()})${ext}`);
+  // 1000 个候选都被占用（极端情况）：加随机段，确保不覆盖任何已有文件
+  return join(destDir, `${base} (${Date.now()}_${Math.random().toString(36).slice(2, 6)})${ext}`);
 }
 
 function copyDirRecursive(src, dest) {
@@ -78,11 +79,24 @@ function copyDirRecursive(src, dest) {
 /** robocopy 文件夹复制（异步，不阻塞 UI，大目录快 5-10 倍） */
 function copyDirWithRobocopy(src, dest) {
   return new Promise((resolve, reject) => {
-    // /E 复制子目录含空目录 /R:1 失败重试1次 /W:1 重试等1秒 /NFL 不记录单个文件
-    exec(`robocopy "${src}" "${dest}" /E /R:1 /W:1 /NFL /NDL /NJH /NJS`, { timeout: 120000 }, (err) => {
-      // robocopy 返回码 0-7 均表示成功（部分复制/有跳过等）
-      if (err && err.code > 7) reject(err);
-      else resolve();
+    // /E 含空目录 /R:1 /W:1 重试 /XJ 不跟随目录联接(防穿出源目录) /NFL /NDL /NJH /NJS 精简输出
+    const args = [src, dest, '/E', '/R:1', '/W:1', '/XJ', '/NFL', '/NDL', '/NJH', '/NJS'];
+    // 用 spawn 传参数数组（不过 cmd.exe）：路径里的 % & ^ 不会被二次解析
+    const ps = spawn('robocopy', args, { windowsHide: true });
+    let stderr = '', timedOut = false;
+    ps.stderr.on('data', d => { stderr += d.toString(); });
+    const timer = setTimeout(() => { timedOut = true; ps.kill(); }, 30 * 60 * 1000); // 30 分钟兜底
+    ps.on('error', (err) => { clearTimeout(timer); reject(err); }); // robocopy 不存在等
+    ps.on('close', (code, signal) => {
+      clearTimeout(timer);
+      // robocopy 退出码 0-7 表示成功（0 无变化 / 1 已复制 / 2 有额外项 / 7 有失败但仍完成）
+      // ⚠️ 被 kill / 超时时 code 为 null 而 signal 有值，必须判失败：
+      //    旧写法 `err.code > 7` 对 null / 'ENOENT' 恒为 false，会把半份副本当成功，调用方随后删掉源 → 丢数据
+      if (timedOut) return reject(new Error('robocopy 超时（30 分钟），已中止'));
+      if (signal || code === null || code > 7) {
+        return reject(new Error(`robocopy 退出码 ${code}${signal ? ` (${signal})` : ''} ${stderr.trim()}`.trim()));
+      }
+      resolve();
     });
   });
 }
@@ -99,29 +113,79 @@ function copyFileAsync(src, dest) {
   });
 }
 
-/** 同步备用方案：当 robocopy 不可用时回退到 fs */
+/**
+ * 同步备用方案：当 robocopy 不可用时回退到 fs。
+ * ⚠️ 任何一项失败都会抛出：调用方（移动/剪切）据此**保留源文件**。
+ *    旧实现只 console.error 后照常返回，调用方接着删源 → 漏拷的文件永久丢失。
+ */
 function copyDirRecursiveSync(src, dest) {
   if (!existsSync(dest)) mkdirSync(dest, { recursive: true });
+  const failed = [];
   for (const name of readdirSync(src, { encoding: 'utf8' })) {
+    const s = join(src, name), d = join(dest, name);
     try {
-      const s = join(src, name), d = join(dest, name);
-      statSync(s).isDirectory() ? copyDirRecursiveSync(s, d) : copyFileSync(s, d);
+      const st = lstatSync(s);
+      if (st.isSymbolicLink()) continue; // 不跟随符号链接/目录联接
+      if (st.isDirectory()) copyDirRecursiveSync(s, d);
+      else copyFileSync(s, d);
     } catch (e) {
-      console.error(`Drive Opener: 复制失败 ${name}: ${e.message}`);
+      failed.push(`${name}: ${e.message}`);
     }
   }
+  if (failed.length) throw new Error(`复制失败 ${failed.length} 项（如 ${failed[0]}）`);
 }
 
+/**
+ * 递归删除目录（不进回收站，慎用）。返回未能删除的项数，调用方据此判断源是否真删干净。
+ * ⚠️ 必须用 lstatSync：遇到符号链接/目录联接只删链接本身，
+ *    旧实现用 statSync 会穿透链接，把**被指向目录里的真实文件**删掉（例如 junction 指向 C:\）。
+ */
 function removeDirRecursive(dir) {
+  let failed = 0;
   for (const name of readdirSync(dir, { encoding: 'utf8' })) {
+    const p = join(dir, name);
     try {
-      const p = join(dir, name);
-      statSync(p).isDirectory() ? removeDirRecursive(p) : unlinkSync(p);
+      const st = lstatSync(p);
+      if (st.isSymbolicLink()) { unlinkSync(p); continue; }
+      if (st.isDirectory()) failed += removeDirRecursive(p);
+      else unlinkSync(p);
     } catch (e) {
+      failed++;
       console.error(`Drive Opener: 删除失败 ${name}: ${e.message}`);
     }
   }
-  try { rmdirSync(dir); } catch {}
+  if (failed === 0) { try { rmdirSync(dir); } catch { failed++; } }
+  return failed;
+}
+
+/** target 是否等于 src 或位于 src 内部（按路径段比较，D:\a 不会误判 D:\ab） */
+function isPathInside(target, src) {
+  if (!target || !src) return false;
+  const norm = p => String(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+  const t = norm(target), s = norm(src);
+  return t === s || t.startsWith(s + '/');
+}
+
+/** HTML 转义（拖拽 text/html 用；文件名来自网络盘/聊天软件/解压产物，属不可信输入） */
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/** Markdown 文本转义（防止文件名里的 ` ] ( ) 破坏链接/代码块结构） */
+function escapeMd(s) {
+  return String(s).replace(/([\\`*_\[\]()<>])/g, '\\$1');
+}
+
+/** 只读文件开头 N 字节（预览大文件用；整文件 readFileSync 会把渲染进程读爆） */
+function readTextHead(p, maxBytes = 300000) {
+  const fd = openSync(p, 'r');
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    const n = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, n).toString('utf8');
+  } finally {
+    try { closeSync(fd); } catch (_) {}
+  }
 }
 
 /** 判断路径是否在「无回收站」的外部驱动器上（非 C: / D: 盘） */
@@ -242,6 +306,45 @@ function copyFilesToOsClipboard(paths) {
     ps.on('error', err => { try { unlinkSync(tmpFile); } catch {} reject(err); });
   });
 }
+/** 读取 Windows 系统剪贴板中的文件列表（CF_HDROP）→ string[] */
+function getOsClipboardFiles() {
+  return new Promise((resolve) => {
+    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    const tmpScript = join(os.tmpdir(), `de_clipread_${stamp}.ps1`);
+    const tmpOut = join(os.tmpdir(), `de_clipread_${stamp}.json`);
+    const psLines = [
+      'Add-Type -AssemblyName System.Windows.Forms',
+      '$out = @()',
+      'try {',
+      '  $files = [System.Windows.Forms.Clipboard]::GetFileDropList()',
+      '  if ($files -ne $null) { foreach ($f in $files) { if ($f) { $out += $f } } }',
+      '} catch { }',
+      // ⚠️ 结果写进临时 JSON 文件而不是 stdout：powershell.exe 被重定向时 stdout 是
+      // 控制台代码页(GBK)，中文路径会乱码；显式用 UTF-8 无 BOM 写出，Node 侧直接解析
+      `[System.IO.File]::WriteAllText('${tmpOut.replace(/'/g, "''")}', (ConvertTo-Json -InputObject $out -Compress), (New-Object System.Text.UTF8Encoding($false)))`,
+    ];
+    writeFileSync(tmpScript, '﻿' + psLines.join('\r\n'), { encoding: 'utf8' });
+    // -STA 必须：Clipboard API 要求 STA 线程模型（与 SetFileDropList 同理）
+    const ps = spawn('powershell', ['-ExecutionPolicy', 'Bypass', '-STA', '-NoProfile', '-File', tmpScript],
+      { windowsHide: true, timeout: 15000 });
+    ps.on('close', () => {
+      try { unlinkSync(tmpScript); } catch {}
+      let files = [];
+      try {
+        const raw = readFileSync(tmpOut, 'utf8').trim();
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          files = (Array.isArray(parsed) ? parsed : [parsed])
+            .filter(p => typeof p === 'string' && p && existsSync(p));
+        }
+      } catch (_) {}
+      try { unlinkSync(tmpOut); } catch {}
+      resolve(files);
+    });
+    ps.on('error', () => { try { unlinkSync(tmpScript); } catch {} resolve([]); });
+  });
+}
+
 function compressWith7z(targets, archivePath, format = 'zip') {
   const targetList = targets.map(t => `"${t}"`).join(' ');
   const sevenZip = find7zPath();
@@ -854,7 +957,17 @@ class RenameModal extends Modal {
       new Notice('⚠️ 名称未变化或无效');
       return;
     }
+    // Windows 非法字符 + 路径分隔符（后者会让文件名被 join 当成子目录，把文件搬出当前目录）
+    if (/[\\/:*?"<>|]/.test(trimmed) || trimmed === '.' || trimmed === '..') {
+      new Notice('⚠️ 名称含非法字符（\\ / : * ? " < > |）');
+      return;
+    }
     const newPath = join(dirname(this.oldPath), trimmed);
+    // ⚠️ renameSync 在 Windows 上会静默覆盖同名文件，必须先查重（批量重命名早有此保护，单独重命名之前漏了）
+    if (existsSync(newPath)) {
+      new Notice(`⚠️ 已存在同名文件: ${trimmed}`);
+      return;
+    }
     try {
       renameSync(this.oldPath, newPath);
       this._done = true;
@@ -926,12 +1039,17 @@ class ConfirmDeleteModal extends Modal {
   doDelete() {
     if (this._done) return;
     this._done = true;
-    if (this.onConfirm) this.onConfirm();
+    if (this.onConfirm) this.onConfirm(true);
     this.close();
   }
 
   onClose() {
     this.contentEl.empty();
+    // 用 Esc / 点遮罩关闭时也要回调，否则调用方的 await 永久挂起（旧实现的内存与流程泄漏）
+    if (!this._done) {
+      this._done = true;
+      if (this.onConfirm) this.onConfirm(false);
+    }
   }
 }
 
@@ -957,9 +1075,10 @@ class FilePreviewModal extends Modal {
 
     try {
       if (isImageFile(name)) {
-        // 图片预览
-        const fs = require('fs');
-        const data = fs.readFileSync(this.filePath);
+        // 图片预览（大图不同步整读：readFileSync + base64 膨胀 1.33 倍会冻结/打爆渲染进程）
+        const st = statSync(this.filePath);
+        if (st.size > 20 * 1024 * 1024) throw new Error(`图片过大（${formatSize(st.size)}），请用系统查看器打开`);
+        const data = readFileSync(this.filePath);
         const base64 = data.toString('base64');
         const mimeTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
           '.gif': 'image/gif', '.bmp': 'image/bmp', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
@@ -969,12 +1088,14 @@ class FilePreviewModal extends Modal {
         img.style.maxHeight = '65vh';
         img.style.objectFit = 'contain';
       } else if (ext === '.pdf') {
-        // PDF 预览 — 使用 iframe
-        contentArea.createEl('iframe', { attr: { src: `file:///${this.filePath.replace(/\\/g, '/')}` } })
+        // PDF 预览 — 使用 iframe。路径要按 URL 分段编码（文件名含空格 / # / ? 时未编码会指向错误路径）
+        const segs = this.filePath.replace(/\\/g, '/').split('/');
+        const pdfUrl = 'file:///' + segs.map((s, i) => (i === 0 && /^[A-Za-z]:$/.test(s)) ? s : encodeURIComponent(s)).join('/');
+        contentArea.createEl('iframe', { attr: { src: pdfUrl } })
           .style.cssText = 'width:100%;height:70vh;border:none;';
       } else if (isTextFile(name)) {
-        // 文本文件预览
-        const text = readFileSync(this.filePath, 'utf-8');
+        // 文本文件预览（只读开头 300KB，避免大 log/csv 整文件进内存）
+        const text = readTextHead(this.filePath);
         const pre = contentArea.createEl('pre');
         pre.textContent = text.slice(0, 50000); // 限制50K字符
         pre.style.cssText = 'white-space:pre-wrap;word-break:break-all;font-size:12px;max-height:65vh;overflow:auto;background:var(--background-primary-alt);padding:12px;border-radius:4px;';
@@ -1048,12 +1169,25 @@ class PasteSelectModal extends Modal {
     let errors = 0;
     for (const src of item.sources) {
       try {
+        // 防自嵌套：目标在源内部时，复制完再删源会把副本一起删掉
+        if (isPathInside(this.currentDir, src)) {
+          errors++;
+          new Notice(`⚠️ 不能把「${basename(src)}」粘贴到它自己的子目录`);
+          continue;
+        }
         const dest = safeDestPath(src, this.currentDir);
-        if (statSync(src).isDirectory()) { await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest)); }
-        else { await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); }); }
+        const isDir = statSync(src).isDirectory();
+        if (isDir) await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest));
+        else await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); });
         if (item.action === 'cut') {
-          if (statSync(src).isDirectory()) removeDirRecursive(src);
-          else unlinkSync(src);
+          try {
+            if (isDir) {
+              const left = removeDirRecursive(src);
+              if (left > 0) throw new Error(`源目录还有 ${left} 项未能删除（可能被占用或只读）`);
+            } else unlinkSync(src);
+          } catch (delErr) {
+            throw new Error(`已复制到目标，但源未删除：${delErr.message}`);
+          }
         }
         copied++;
       } catch (e) {
@@ -1100,7 +1234,6 @@ class DriveExplorerView extends ItemView {
   }
 
   getViewType() { return VIEW_TYPE; }
-  getIcon() { return 'folder'; }
 
   getDisplayText() {
     if (this.showingDriveSelector) return '盘符选择';
@@ -1119,6 +1252,10 @@ class DriveExplorerView extends ItemView {
   getSelectedPaths() { return [...this.selectedPaths]; }
 
   async onOpen() {
+    // Obsidian 在「标签页被拖到别的分栏/新窗口」时会再次调用 onOpen；
+    // 旧实现每次都无条件注册一遍监听 → 一次 Delete/F2/拖放触发两次（拖放落盘两份文件）
+    if (this._listenersBound) { this.drives = getAvailableDrives(); this.render(); return; }
+    this._listenersBound = true;
     this.containerEl.setAttribute('tabindex', '0');
     this.containerEl.style.outline = 'none';
     this.containerEl.addEventListener('click', (e) => {
@@ -1135,6 +1272,8 @@ class DriveExplorerView extends ItemView {
     });
     this.registerMouseButtons();
     this.registerKeyboardShortcuts();
+    // 外部文件拖放（资源管理器 / 微信 / QQ 等）→ 复制进当前目录
+    this.registerExternalDropZone();
     // 框选：空白处 mousedown 启动
     this.containerEl.addEventListener('mousedown', (e) => this._bandMouseDown(e));
     // 用 Obsidian Scope 注册 F2（比 DOM keydown 优先级更高，能拦截 Obsidian 内置命令）
@@ -1153,6 +1292,12 @@ class DriveExplorerView extends ItemView {
     this.containerEl.focus();
   }
 
+  onClose() {
+    // 框选过程中关闭视图时，挂在 document 上的 mousemove/mouseup 必须摘掉，否则闭包+监听一直留在全局
+    try { this._bandCancel(); } catch (_) {}
+    this.containerEl.classList.remove('de-drop-active');
+  }
+
   registerMouseButtons() {
     this.containerEl.addEventListener('mouseup', (e) => {
       if (e.button === 3) { this.goBack(); e.preventDefault(); }
@@ -1160,10 +1305,81 @@ class DriveExplorerView extends ItemView {
     });
   }
 
+  /* =============================================================== */
+  /*  外部文件拖放（资源管理器 / 微信 / QQ 等）                          */
+  /* =============================================================== */
+
+  /**
+   * 把整个视图注册为外部文件拖放区。
+   *
+   * 旧实现只给「.de-list 空白区」和「文件夹行」挂了 drop 监听，于是：
+   *   - 落在文件行上 → dragover 没 preventDefault，Chromium 判定「不允许放置」（🚫 光标），
+   *     连 drop 事件都不会触发（这是拖拽静默失效最常见的原因）
+   *   - 落在列表底部空白（.de-list 高度只等于内容高度，撑不满容器）、
+   *     导航栏、预览面板 → 同样收不到 drop
+   * 现在统一在 containerEl 上兜底：落点是文件夹行 → 放进该文件夹，其余区域 → 放进当前目录。
+   */
+  registerExternalDropZone() {
+    const zone = this.containerEl;
+
+    // 是否是「本插件该处理」的拖拽：内部拖拽，或带 Files 的外部文件拖拽
+    const isCandidate = (e) => {
+      const dt = e.dataTransfer;
+      if (!dt) return false;
+      if (this._dragSourcePaths && this._dragSourcePaths.size) return true;
+      const types = Array.from(dt.types || []);
+      return types.includes('Files');
+    };
+    const isExternal = () => !this._dragSourcePaths || this._dragSourcePaths.size === 0;
+
+    zone.addEventListener('dragenter', (e) => {
+      if (!isCandidate(e)) return;
+      e.preventDefault();
+      zone.classList.add('de-drop-active');
+    });
+
+    zone.addEventListener('dragover', (e) => {
+      if (!isCandidate(e)) return;
+      // ⚠️ 关键：dragover 必须 preventDefault，否则永远不会触发 drop（无任何报错）
+      e.preventDefault();
+      e.stopPropagation();
+      if (isExternal()) e.dataTransfer.dropEffect = 'copy'; // 外部拖入 = 复制语义
+    });
+
+    zone.addEventListener('dragleave', (e) => {
+      if (!zone.contains(e.relatedTarget)) zone.classList.remove('de-drop-active');
+    });
+
+    zone.addEventListener('drop', (e) => {
+      if (e.defaultPrevented) return; // 已被文件行 / .de-list 的处理函数接管
+      if (!isCandidate(e)) return;
+      e.preventDefault();
+      e.stopPropagation(); // 阻止 Obsidian 全局的「拖入文件进库」处理，避免重复落盘
+      zone.classList.remove('de-drop-active');
+      const targetDir = this.resolveDropDir(e);
+      if (!targetDir) return;
+      const isCopy = isExternal() || e.ctrlKey || e.metaKey;
+      this.dropFilesInto(targetDir, isCopy, this.getExternalDropPaths(e));
+    });
+  }
+
+  /** 拖放落点 → 目标目录（文件夹行 = 该文件夹，其余 = 当前目录） */
+  resolveDropDir(e) {
+    const item = e.target && e.target.closest ? e.target.closest('.de-item') : null;
+    if (item && item.dataset.path && this._dirPaths && this._dirPaths.has(item.dataset.path)) {
+      return item.dataset.path;
+    }
+    return this.currentPath || null;
+  }
+
   registerKeyboardShortcuts() {
     this.containerEl.addEventListener('keydown', (e) => {
       if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); this.goBack(); return; }
       if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); this.goForward(); return; }
+      // ⚠️ 在输入框（搜索框/重命名框）里打字时，插件快捷键一律不生效：
+      //    否则选中文件后再去搜索框按 Delete 删字符，会把文件删进回收站（外部盘上=永久删除）
+      var isInput = e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable;
+      if (isInput) return;
       if (e.key === 'F2' && this.selectedPaths.size > 0) {
         e.preventDefault();
         e.stopPropagation();
@@ -1171,7 +1387,6 @@ class DriveExplorerView extends ItemView {
         this.renameItem({ name: basename(targetPath), path: targetPath });
         return;
       }
-      var isInput = e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA';
       if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC' && !isInput && this.selectedPaths.size > 0) {
         e.preventDefault();
         if (e.shiftKey) { this.copyFilePath({ path: [...this.selectedPaths][0] }); }
@@ -1181,11 +1396,19 @@ class DriveExplorerView extends ItemView {
       if ((e.ctrlKey || e.metaKey) && e.key === 'x' && !isInput && this.selectedPaths.size > 0) {
         e.preventDefault(); this.cutFiles({ path: [...this.selectedPaths][0] }); return;
       }
+      // Ctrl+Shift+V：强制从 Windows 系统剪贴板粘贴（忽略插件内部剪贴板）
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyV') {
+        if (isInput) return;
+        e.preventDefault(); e.stopPropagation();
+        this.pasteFromOsClipboard();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.key === 'v') {
         if (isInput) return;
         e.preventDefault();
         if (fileClipboard.items.length === 1) { this.pasteFiles(); }
-        else { this.showPasteMenu(); }
+        else if (fileClipboard.items.length > 1) { this.showPasteMenu(); }
+        else { this.pasteFromOsClipboard(); } // 内部剪贴板为空 → 读系统剪贴板
         return;
       }
       if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
@@ -1217,7 +1440,13 @@ class DriveExplorerView extends ItemView {
   render() {
     this.saveScrollPos();
     const { containerEl } = this;
+    containerEl.classList.remove('de-drop-active'); // 清掉可能残留的拖入高亮
     containerEl.empty();
+    // 盘符选择器给容器加的 padding/class 在进入目录视图时必须撤掉，否则布局永久偏移
+    if (!this.showingDriveSelector) {
+      containerEl.removeClass('de-drive-selector');
+      containerEl.style.padding = '';
+    }
     if (this.showingDriveSelector) { this.renderDriveSelector(containerEl); return; }
     this.renderExplorer(containerEl);
     this.restoreScrollPos();
@@ -1336,9 +1565,14 @@ class DriveExplorerView extends ItemView {
     const searchInput = navRow.createEl('input', { cls: 'de-search-input', attr: { type: 'text', placeholder: '🔍 搜索文件…' } });
     searchInput.style.cssText = 'flex:1;padding:4px 8px;border:1px solid var(--background-modifier-border);border-radius:4px;font-size:12px;min-width:60px;';
     searchInput.value = this.searchQuery;
+    // 输入防抖：搜索是同步递归遍历，逐键触发会在大目录上把 UI 冻住
+    let searchTimer = null;
     searchInput.addEventListener('input', (e) => {
       this.searchQuery = e.target.value;
-      this.renderFileList(this.containerEl.querySelector('.de-list'), true);
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => {
+        this.renderFileList(this.containerEl.querySelector('.de-list'), true);
+      }, 220);
     });
 
     header.createDiv({ cls: 'de-path', text: this.currentPath || '' });
@@ -1398,7 +1632,7 @@ class DriveExplorerView extends ItemView {
     list.addEventListener('drop', (e) => {
       if (e.target.closest('.de-item')) return;
       e.preventDefault();
-      this.dropFilesInto(this.currentPath, e.ctrlKey || e.metaKey);
+      this.dropFilesInto(this.currentPath, e.ctrlKey || e.metaKey, this.getExternalDropPaths(e));
     });
 
     this.renderFileList(list);
@@ -1417,15 +1651,21 @@ class DriveExplorerView extends ItemView {
   _recursiveSearch(rootDir, query) {
     const q = query.toLowerCase();
     const results = [];
-    const walk = (dir) => {
+    const MAX_DEPTH = 12;      // 深度上限：防止目录联接自环时无限递归
+    const MAX_SCAN = 50000;    // 扫描条目上限：防止在盘符根搜索时把 UI 冻死
+    let scanned = 0;
+    const walk = (dir, depth) => {
+      if (depth > MAX_DEPTH || scanned > MAX_SCAN) return;
       let names;
       try { names = readdirSync(dir, { encoding: 'utf8' }); } catch { return; }
       for (const name of names) {
         if (name === '.' || name === '..') continue;
         if (name.startsWith('~$')) continue; // 跳过 Office 临时文件
+        if (++scanned > MAX_SCAN) return;
         const fp = join(dir, name);
         try {
-          const s = statSync(fp);
+          const s = lstatSync(fp);
+          if (s.isSymbolicLink()) continue; // 不跟随符号链接/目录联接（避免自环）
           const isDir = s.isDirectory();
           // 文件名/文件夹名匹配查询
           if (name.toLowerCase().includes(q)) {
@@ -1433,16 +1673,17 @@ class DriveExplorerView extends ItemView {
             results.push({ name, path: fp, isDir, size: s.size, mtime: s.mtime, relPath });
           }
           // 递归子目录
-          if (isDir) walk(fp);
+          if (isDir) walk(fp, depth + 1);
         } catch (_) {}
       }
     };
-    walk(rootDir);
+    walk(rootDir, 0);
     return results;
   }
 
   renderFileList(container, keepSearch = false) {
     container.empty();
+    this._dirPaths = new Set(); // 供拖放落点判断（见 resolveDropDir）
     if (!this.currentPath || !existsSync(this.currentPath)) {
       container.createDiv({ cls: 'de-msg de-err', text: '❌ 路径不存在' });
       return;
@@ -1494,7 +1735,45 @@ class DriveExplorerView extends ItemView {
       });
     }
 
+    this._dirPaths = new Set(entries.filter(e => e.isDir).map(e => e.path));
+    this._thumbBudget = 300; // 单次渲染最多新建 300 张缩略图（命中缓存的另算）
+
     for (const entry of entries) this.renderEntry(container, entry);
+  }
+
+  /** 生成 64×64 缩略图 data URI（按 路径+mtime 缓存，只读一次盘） */
+  buildThumbnail(entry) {
+    const key = `${entry.path}|${entry.mtime ? entry.mtime.getTime() : entry.size}`;
+    if (this.thumbnails.has(key)) return Promise.resolve(this.thumbnails.get(key));
+    return new Promise((resolve) => {
+      let url = null;
+      try {
+        if (entry.size > 30 * 1024 * 1024) return resolve(null); // 超大图不生成
+        const data = readFileSync(entry.path);
+        const ext = extname(entry.name).toLowerCase();
+        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+          '.gif': 'image/gif', '.bmp': 'image/bmp', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
+        url = URL.createObjectURL(new Blob([data], { type: mime[ext] || 'image/png' }));
+        const probe = new Image();
+        probe.onload = () => {
+          try {
+            const canvas = document.createElement('canvas');
+            canvas.width = canvas.height = 64;
+            canvas.getContext('2d').drawImage(probe, 0, 0, 64, 64);
+            const uri = canvas.toDataURL('image/png');
+            this.thumbnails.set(key, uri);
+            if (this.thumbnails.size > 400) this.thumbnails.delete(this.thumbnails.keys().next().value);
+            resolve(uri);
+          } catch (_) { resolve(null); } // canvas 被污染等 → 退回 emoji 图标
+          if (url) URL.revokeObjectURL(url);
+        };
+        probe.onerror = () => { if (url) URL.revokeObjectURL(url); resolve(null); };
+        probe.src = url;
+      } catch (_) {
+        if (url) URL.revokeObjectURL(url);
+        resolve(null);
+      }
+    });
   }
 
   renderEntry(container, entry) {
@@ -1504,18 +1783,22 @@ class DriveExplorerView extends ItemView {
     item.draggable = true;
 
     // 图标（支持缩略图）
-    if (isImageFile(entry.name) && entry.size < 5 * 1024 * 1024) {
-      // 生成缩略图
-      try {
-        const data = readFileSync(entry.path);
-        const b64 = data.toString('base64');
-        const ext = extname(entry.name).toLowerCase();
-        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-          '.gif': 'image/gif', '.bmp': 'image/bmp', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
-        const thumb = item.createEl('img', { cls: 'de-thumb' });
-        thumb.src = `data:${mime[ext] || 'image/png'};base64,${b64}`;
-        thumb.style.cssText = 'width:32px;height:32px;object-fit:cover;border-radius:3px;flex-shrink:0;';
-      } catch { item.createSpan({ cls: 'de-icon', text: '🖼️' }); }
+    if (isImageFile(entry.name)) {
+      const img = item.createEl('img', { cls: 'de-thumb' });
+      img.style.cssText = 'width:32px;height:32px;object-fit:cover;border-radius:3px;flex-shrink:0;';
+      const fallback = () => {
+        if (!img.isConnected) return;
+        const span = document.createElement('span');
+        span.className = 'de-icon';
+        span.textContent = '🖼️';
+        img.replaceWith(span);
+      };
+      // 每次 render 只新建有限张（命中缓存的直接返回，不计入）：
+      // 旧实现每次 render 对每张图同步 readFileSync + base64，进图片大目录或搜索框逐键触发时会冻死/OOM
+      if (this._thumbBudget > 0) {
+        this._thumbBudget--;
+        this.buildThumbnail(entry).then(uri => { if (uri && img.isConnected) img.src = uri; else if (!uri) fallback(); }).catch(fallback);
+      } else fallback();
     } else {
       item.createSpan({ cls: 'de-icon', text: entry.isDir ? '📁' : this.getIcon(entry.name) });
     }
@@ -1534,9 +1817,10 @@ class DriveExplorerView extends ItemView {
       // 标准 file:// URI（text/uri-list 规范要求每行以 CRLF 结尾）
       const fileUri = 'file:///' + path.replace(/\\/g, '/');
       e.dataTransfer.setData('text/uri-list', fileUri + '\r\n');
-      // HTML 超链接格式（支持富文本编辑器和浏览器）
+      // HTML 超链接格式（支持富文本编辑器和浏览器）；文件名必须转义，
+      // 否则含 <...> 的文件名拖进 Word/Outlook/浏览器时会被当 HTML 解析
       e.dataTransfer.setData('text/html',
-        `<a href="${fileUri}">${name}</a>`);
+        `<a href="${escapeHtml(fileUri)}">${escapeHtml(name)}</a>`);
       e.dataTransfer.effectAllowed = 'all';
       // 自定义拖拽图像（使用文件名）
       if (e.dataTransfer.setDragImage) {
@@ -1575,7 +1859,7 @@ class DriveExplorerView extends ItemView {
         e.preventDefault();
         item.classList.remove('de-drag-over');
         const isCopy = e.ctrlKey || e.metaKey;
-        this.dropFilesInto(entry.path, isCopy);
+        this.dropFilesInto(entry.path, isCopy, this.getExternalDropPaths(e));
       });
     }
 
@@ -1746,6 +2030,8 @@ class DriveExplorerView extends ItemView {
   }
 
   getIcon(name) {
+    // 无参调用 = Obsidian 渲染标签页图标；此前这里被上面那个空参定义覆盖过（重复方法名，后定义者生效）
+    if (!name) return 'folder';
     const map = {
       '.md': '📝',  '.txt': '📄',  '.pdf': '📕',
       '.doc': '📘', '.docx': '📘',
@@ -1774,6 +2060,11 @@ class DriveExplorerView extends ItemView {
 
     try {
       if (isImageFile(name)) {
+        const st0 = statSync(filePath);
+        if (st0.size > 20 * 1024 * 1024) {
+          container.createEl('p', { text: `⚠️ 图片过大（${formatSize(st0.size)}），已跳过预览`, cls: 'de-wps-hint' });
+          return;
+        }
         const data = readFileSync(filePath);
         const b64 = data.toString('base64');
         const mimeTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
@@ -1782,7 +2073,7 @@ class DriveExplorerView extends ItemView {
         img.src = `data:${mimeTypes[ext] || 'image/png'};base64,${b64}`;
         img.style.cssText = 'max-width:100%;max-height:300px;object-fit:contain;border-radius:4px;';
       } else if (isTextFile(name)) {
-        const text = readFileSync(filePath, 'utf-8');
+        const text = readTextHead(filePath, 20000);
         const pre = container.createEl('pre');
         pre.textContent = text.slice(0, 2000);
         pre.style.cssText = 'white-space:pre-wrap;word-break:break-all;font-size:11px;max-height:300px;overflow:auto;';
@@ -1948,6 +2239,8 @@ class DriveExplorerView extends ItemView {
       if (fileClipboard.items.length > 1) {
         menu.addItem(i => i.setTitle('📋 选择粘贴内容…').setIcon('clipboard-list').onClick(() => this.showPasteMenu()));
       }
+    } else {
+      menu.addItem(i => i.setTitle('📝 从系统剪贴板粘贴').setIcon('paste').onClick(() => this.pasteFromOsClipboard()));
     }
 
     menu.addSeparator();
@@ -2048,6 +2341,9 @@ class DriveExplorerView extends ItemView {
       if (fileClipboard.items.length > 1) {
         menu.addItem(i => i.setTitle('📋 选择粘贴内容…').setIcon('clipboard-list').onClick(() => this.showPasteMenu()));
       }
+    } else {
+      menu.addSeparator();
+      menu.addItem(i => i.setTitle('📝 从系统剪贴板粘贴').setIcon('paste').onClick(() => this.pasteFromOsClipboard()));
     }
 
     menu.showAtMouseEvent(event);
@@ -2062,6 +2358,7 @@ class DriveExplorerView extends ItemView {
       case 'excel': baseName = '新建 Excel 表格.xlsx'; createFn = (p) => this.createExcelDoc(p); break;
       default: return;
     }
+    if (!this.currentPath) { new Notice('⚠️ 请先进入一个文件夹再新建'); return; }
     let targetPath = join(this.currentPath, baseName);
     if (existsSync(targetPath)) {
       const ext = extname(baseName);
@@ -2155,30 +2452,81 @@ class DriveExplorerView extends ItemView {
     if (fileClipboard.items.length === 0) return;
     const item = fileClipboard.items[0];
     const destDir = this.currentPath;
-    let copied = 0;
+    if (!destDir) { new Notice('⚠️ 请先进入一个文件夹再粘贴'); return; }
+    let copied = 0, errors = 0, skipped = 0;
     new Notice(`⏳ 正在粘贴 ${item.sources.length} 项…`);
     for (const src of item.sources) {
       try {
+        // ① 防自嵌套：目标在源内部时，复制完再删源会把副本一起删掉（旧实现会整目录丢失）
+        if (isPathInside(destDir, src)) {
+          skipped++;
+          new Notice(`⚠️ 不能把「${basename(src)}」粘贴到它自己的子目录`);
+          continue;
+        }
+        // ② 剪切回原目录 = 空操作（否则会被 safeDestPath 改名成 "xxx (1)"，原名消失）
+        if (item.action === 'cut' && dirname(src).replace(/\\/g, '/').toLowerCase() === destDir.replace(/\\/g, '/').toLowerCase()) {
+          skipped++;
+          continue;
+        }
         const dest = safeDestPath(src, destDir);
-        if (statSync(src).isDirectory()) { await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest)); }
-        else { await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); }); }
+        const isDir = statSync(src).isDirectory();
+        if (isDir) await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest));
+        else await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); });
         if (item.action === 'cut') {
-          if (statSync(src).isDirectory()) removeDirRecursive(src);
-          else unlinkSync(src);
+          // ③ 删源失败（只读/被占用）不能让用户以为"没动过"：明确告知已复制但源未删
+          try {
+            if (isDir) {
+              const left = removeDirRecursive(src);
+              if (left > 0) throw new Error(`源目录还有 ${left} 项未能删除（可能被占用或只读）`);
+            } else unlinkSync(src);
+          } catch (delErr) {
+            throw new Error(`已复制到目标，但源未删除：${delErr.message}`);
+          }
         }
         copied++;
       } catch (e) {
+        errors++;
         new Notice(`❌ 操作失败: ${basename(src)} - ${e.message}`);
       }
     }
-    if (item.action === 'cut') fileClipboard.items.shift();
-    new Notice(`✅ 粘贴完成: ${copied} 项`);
+    // 只有全部成功才消费剪切条目，失败时保留以便重试（防丢源）
+    if (item.action === 'cut' && errors === 0 && skipped === 0) fileClipboard.items.shift();
+    new Notice(`✅ 粘贴完成: ${copied} 项${errors > 0 ? `，${errors} 项失败` : ''}`);
     this.render();
   }
 
   showPasteMenu() {
     if (fileClipboard.items.length <= 1) { this.pasteFiles(); return; }
     new PasteSelectModal(this.app, this.currentPath, this).open();
+  }
+
+  /**
+   * 从 Windows 系统剪贴板粘贴（在资源管理器里 Ctrl+C 复制的文件）。
+   * 插件内置的 fileClipboard 只在 Obsidian 内部有效，读不到系统剪贴板的 CF_HDROP，
+   * 所以外部复制必须走这条 PowerShell 读取路径。
+   */
+  async pasteFromOsClipboard() {
+    const destDir = this.currentPath;
+    if (!destDir) { new Notice('⚠️ 请先进入一个文件夹再粘贴'); return; }
+    new Notice('⏳ 正在读取系统剪贴板…');
+    const sources = await getOsClipboardFiles();
+    if (!sources.length) {
+      new Notice('⚠️ 系统剪贴板里没有文件\n（仅支持在资源管理器里 Ctrl+C 复制的文件；纯文本/图片内容读不到）', 8000);
+      return;
+    }
+    let ok = 0;
+    for (const src of sources) {
+      try {
+        const dest = safeDestPath(src, destDir); // 重名自动加 (1)
+        if (statSync(src).isDirectory()) { await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest)); }
+        else { await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); }); }
+        ok++;
+      } catch (e) {
+        new Notice(`❌ 粘贴失败: ${basename(src)} - ${e.message}`);
+      }
+    }
+    new Notice(`📋 已从系统剪贴板粘贴 ${ok} 项到 ${basename(destDir)}`);
+    this.render();
   }
 
   /* =============================================================== */
@@ -2304,30 +2652,100 @@ class DriveExplorerView extends ItemView {
     }
   }
 
+  /** 解析从插件外部（资源管理器/微信等）拖入的文件路径 */
+  getExternalDropPaths(e) {
+    const items = [];
+    const dt = e.dataTransfer;
+    if (!dt) return items;
+    // ① Electron: dataTransfer.files 里的 File（files 偶发为空时退回 items，见 electron#41977）
+    const fileList = (dt.files && dt.files.length)
+      ? Array.from(dt.files)
+      : (dt.items ? Array.from(dt.items).filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean) : []);
+    for (const f of fileList) {
+      let p = f.path; // 旧版 Electron 直接暴露 File.path
+      if (!p) {
+        // Electron >=32 移除 File.path，改用 webUtils.getPathForFile
+        try {
+          const { webUtils } = require('electron');
+          if (webUtils && webUtils.getPathForFile) p = webUtils.getPathForFile(f);
+        } catch (_) {}
+      }
+      // 微信等虚拟文件：实际路径是缓存目录里的乱码/临时名，
+      // File.name 才是聊天里显示的原名 → 记录原名，落盘时恢复
+      const name = p && f.name && f.name !== basename(p) ? f.name : null;
+      // ② 完全拿不到本地路径（虚拟文件 / 沙箱裁剪）：带上 File 本体，落盘时按字节流写入
+      items.push({ src: p || null, name: name || f.name || null, file: p ? null : f });
+    }
+    if (items.length) return items;
+    // ③ 兜底: text/uri-list（file:// 协议的 URL）
+    const uriList = dt.getData ? dt.getData('text/uri-list') : '';
+    for (const line of uriList.split('\n')) {
+      const m = line.trim().match(/^file:\/\/(.+)$/i);
+      if (m) {
+        let p2 = m[1];
+        try { p2 = decodeURIComponent(m[1]); } catch (_) { /* 路径含裸 % 时保留原文，避免 URIError 让整个 drop 静默失效 */ }
+        items.push({ src: p2, name: null, file: null });
+      }
+    }
+    // ④ 什么都没解析出来：把 dataTransfer 里的真实格式打出来，便于定位（微信/Outlook 这类
+    //    虚拟文件拖拽是 Windows OLE 层的兼容问题，浏览器侧拿不到数据时只能看到这个日志）
+    if (!items.length && (!this._dragSourcePaths || this._dragSourcePaths.size === 0)) {
+      const types = dt.types ? Array.from(dt.types).join(', ') : '(无)';
+      console.warn('[drive-opener] 未能从拖放数据中解析出文件',
+        { types, files: dt.files ? dt.files.length : 0, items: dt.items ? dt.items.length : 0 });
+      new Notice(`⚠️ 未能识别拖入的内容\n浏览器收到的格式: ${types}`, 10000);
+    }
+    return items;
+  }
+
   /** 拖放文件到目标目录（移动或复制） */
-  async dropFilesInto(targetDir, isCopy = false) {
-    const sources = this._dragSourcePaths;
-    if (!sources || sources.size === 0) {
+  async dropFilesInto(targetDir, isCopy = false, externalItems = null) {
+    this.containerEl.classList.remove('de-drop-active'); // 清掉拖入高亮（item/list 的处理函数不会走到容器层清理）
+    let sources = this._dragSourcePaths;
+    // 外部应用（资源管理器/微信等）拖入：_dragSourcePaths 为空，改用 dataTransfer 解析出的路径
+    const extNameMap = new Map(); // src → 原始显示名（微信虚拟文件的乱码路径用原名落盘）
+    // 注意：插件内部拖拽时，Chromium 也会从 text/uri-list 生成 dataTransfer.files，
+    // 导致 getExternalDropPaths 返回路径。因此只有本插件不是拖拽源时才判定为"外部拖入"，
+    // 否则内部拖动会被误判成复制而非移动。
+    const isExternalDrop = (!sources || sources.size === 0) && externalItems && externalItems.length > 0;
+    const virtualFiles = []; // 无本地路径、只能按字节流落盘的拖入项（虚拟文件）
+    if (isExternalDrop) {
+      sources = new Set();
+      for (const it of externalItems) {
+        if (it.src) {
+          sources.add(it.src);
+          if (it.name) extNameMap.set(it.src, it.name);
+        } else if (it.file) {
+          virtualFiles.push(it);
+        }
+      }
+    }
+    if ((!sources || sources.size === 0) && virtualFiles.length === 0) {
       new Notice('⚠️ 没有可拖放的文件');
       return;
     }
-    // 过滤掉自身和子目录
-    const normTarget = targetDir.replace(/\\/g, '/') + '/';
+    // 外部拖入（微信等虚拟文件）强制复制，不移动来源应用的缓存文件；Ctrl 拖拽同样复制
+    const doCopy = isCopy || isExternalDrop;
+    const normDirOf = (p) => dirname(p).replace(/\\/g, '/').toLowerCase();
+    // 过滤：① 目标在源内部（含自身）→ 复制完再删源会把副本一起删掉，禁止
+    //       ② 移动语义下源已在目标目录内 → 空操作（否则被 safeDestPath 改名成 "xxx (1)"）
     const valid = [...sources].filter(p => {
-      if (p === targetDir) return false;
-      if (p.replace(/\\/g, '/') + '/' === normTarget) return false; // 自己的子目录
-      if (p.replace(/\\/g, '/').startsWith(normTarget)) return false;
+      if (isPathInside(targetDir, p)) return false;
+      if (!doCopy && normDirOf(p) === targetDir.replace(/\\/g, '/').toLowerCase()) return false;
       return true;
     });
-    if (valid.length === 0) {
-      new Notice('⚠️ 不能将文件移动到自身或子目录');
+    if (valid.length === 0 && virtualFiles.length === 0) {
+      new Notice(sources.size > 0 ? '⚠️ 不能移动到自身或其子目录（或文件已在目标目录中）' : '⚠️ 没有可拖放的文件');
       return;
     }
     let success = 0;
     for (const src of valid) {
       try {
-        const dest = safeDestPath(src, targetDir);
-        if (isCopy) {
+        // 微信等虚拟文件：缓存路径是乱码名，用原始显示名生成目标路径（重名自动加序号）
+        const dest = extNameMap.has(src)
+          ? safeDestPath(join(targetDir, extNameMap.get(src)), targetDir)
+          : safeDestPath(src, targetDir);
+        if (doCopy) {
           if (statSync(src).isDirectory()) await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest));
           else { await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); }); }
         } else {
@@ -2335,12 +2753,14 @@ class DriveExplorerView extends ItemView {
           try {
             renameSync(src, dest);
           } catch (renameErr) {
-            if (statSync(src).isDirectory()) {
+            const isDir = statSync(src).isDirectory();
+            if (isDir) {
               await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest));
-              removeDirRecursive(src);
+              const left = removeDirRecursive(src);
+              if (left > 0) throw new Error(`已复制，但源目录还有 ${left} 项未能删除（可能被占用或只读）`);
             } else {
               await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); });
-              unlinkSync(src);
+              try { unlinkSync(src); } catch (e2) { throw new Error(`已复制到目标，但源未删除：${e2.message}`); }
             }
           }
         }
@@ -2349,8 +2769,20 @@ class DriveExplorerView extends ItemView {
         new Notice(`❌ 操作失败: ${basename(src)}`);
       }
     }
+    // 虚拟文件（拿不到本地路径，只有 File 本体）：按字节流直接写入目标目录
+    for (const it of virtualFiles) {
+      try {
+        const buf = Buffer.from(await it.file.arrayBuffer());
+        const fileName = it.name || `拖入文件_${Date.now()}`;
+        const dest = safeDestPath(join(targetDir, fileName), targetDir);
+        writeFileSync(dest, buf);
+        success++;
+      } catch (e) {
+        new Notice(`❌ 保存失败: ${it.name || '未知文件'}`);
+      }
+    }
     if (success > 0) {
-      new Notice(`${isCopy ? '📋 已复制' : '📂 已移动'} ${success} 项到 ${basename(targetDir)}`);
+      new Notice(`${doCopy ? '📋 已复制' : '📂 已移动'} ${success} 项到 ${basename(targetDir)}`);
       this._dragSourcePaths = null;
       this.selectedPaths.clear();
       this.render();
@@ -2384,9 +2816,10 @@ class DriveExplorerView extends ItemView {
       msg += `<br><br>是否确认永久删除选中的文件？`;
 
       // 弹窗二次确认
-      await new Promise((resolve) => {
+      const confirmed = await new Promise((resolve) => {
         new ConfirmDeleteModal(this.app, msg, resolve).open();
       });
+      if (!confirmed) { new Notice('已取消删除'); return; }
     }
 
     new Notice(`🗑️ 正在将 ${plural} 移入回收站...`);
@@ -2394,10 +2827,12 @@ class DriveExplorerView extends ItemView {
     for (const p of targets) {
       try {
         const isDir = statSync(p).isDirectory();
-        const psPath = p.replace(/\\/g, '\\\\');
+        // PowerShell 单引号字符串里反斜杠不是转义符：只把 ' 翻倍即可。
+        // （旧实现把反斜杠也翻倍，本地路径靠 Win32 折叠分隔符侥幸能跑，UNC \\server\share 必失败）
+        const psPath = p.replace(/'/g, "''");
         const script = isDir
-          ? `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('${psPath.replace(/'/g, "''")}', 'OnlyErrorDialogs', 'SendToRecycleBin');`
-          : `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('${psPath.replace(/'/g, "''")}', 'OnlyErrorDialogs', 'SendToRecycleBin');`;
+          ? `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('${psPath}', 'OnlyErrorDialogs', 'SendToRecycleBin');`
+          : `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('${psPath}', 'OnlyErrorDialogs', 'SendToRecycleBin');`;
         await runPowershell(script);
         success++;
       } catch (e) { new Notice(`❌ 删除失败: ${basename(p)}`); }
@@ -2422,17 +2857,28 @@ class DriveExplorerView extends ItemView {
   /* =============================================================== */
   /*  插入引用                                                       */
   /* =============================================================== */
+  /** 取一个可写入的 Markdown 视图：优先当前激活的，其次任一打开的笔记
+   *  （右键菜单是在 DO 视图里触发的，它自己才是 active view，getActiveViewOfType 常常返回 null） */
+  getMarkdownView() {
+    const active = this.app.workspace.getActiveViewOfType(MarkdownView);
+    if (active && active.editor) return active;
+    for (const leaf of this.app.workspace.getLeavesOfType('markdown')) {
+      if (leaf.view instanceof MarkdownView && leaf.view.editor) return leaf.view;
+    }
+    return null;
+  }
+
   insertFileRef(entry) {
-    const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+    const mdView = this.getMarkdownView();
     if (!mdView) { new Notice('⚠️ 请先打开一个笔记文件'); return; }
-    const editor = mdView.editor;
-    const link = `[${entry.name}](file:///${entry.path.replace(/\\/g, '/')})`;
-    editor.replaceSelection(link);
+    // 文件名转义 + 路径 URL 编码（文件名含空格/#/括号时裸链接会失效）
+    const link = `[${escapeMd(entry.name)}](file:///${encodeURI(entry.path.replace(/\\/g, '/'))})`;
+    mdView.editor.replaceSelection(link);
     new Notice('✅ 已插入文件引用');
   }
 
   insertFolderIndex(entry) {
-    const mdView = this.app.workspace.getActiveViewOfType(MarkdownView);
+    const mdView = this.getMarkdownView();
     if (!mdView) { new Notice('⚠️ 请先打开一个笔记文件'); return; }
     let names;
     try { names = readdirSync(entry.path, { encoding: 'utf8' }); }
@@ -2444,8 +2890,10 @@ class DriveExplorerView extends ItemView {
       if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
       return a.name.localeCompare(b.name, 'zh-CN');
     });
-    let content = `### 📁 ${entry.name}\n\n`;
-    for (const it of items) content += `- ${it.isDir ? '📁' : '📄'} \`${it.name}\`\n`;
+    // 文件名统一转义：旧实现用 `反引号` 包裹，文件名里若含反引号会提前闭合，
+    // 含 <xxx> 时在阅读视图里还会被当行内 HTML 渲染
+    let content = `### 📁 ${escapeMd(entry.name)}\n\n`;
+    for (const it of items) content += `- ${it.isDir ? '📁' : '📄'} ${escapeMd(it.name)}\n`;
     mdView.editor.replaceSelection(content);
     new Notice('✅ 已插入文件夹索引');
   }
@@ -2502,8 +2950,16 @@ module.exports = class DriveOpenerPlugin extends Plugin {
     this.app.workspace.revealLeaf(leaf);
   }
 
+  onunload() {
+    // 禁用/重载插件时清理：残留的 explorer 标签 + 注入的样式表（旧实现两者都会留下）
+    this.app.workspace.detachLeavesOfType(VIEW_TYPE);
+    document.getElementById('drive-opener-style')?.remove();
+  }
+
   injectStyles() {
+    document.getElementById('drive-opener-style')?.remove(); // 幂等：每次 onload 重新注入且不叠加
     const style = document.createElement('style');
+    style.id = 'drive-opener-style';
     style.textContent = `
       .de-header { padding: 12px 16px 8px; border-bottom: 1px solid var(--background-modifier-border); }
       .de-nav-row { display: flex; gap: 6px; margin-bottom: 8px; align-items: center; }
@@ -2526,6 +2982,15 @@ module.exports = class DriveOpenerPlugin extends Plugin {
       }
       .de-item.de-dragging { opacity: 0.5; }
       .de-item.de-drag-over { outline: 2px solid var(--interactive-accent); outline-offset: -2px; background: var(--background-modifier-hover); }
+      /* 外部文件拖入：整块列表区高亮 + 提示（拖放目标 = 当前文件夹） */
+      .de-drop-active .de-list-container { outline: 2px dashed var(--interactive-accent); outline-offset: -4px; }
+      .de-drop-active .de-list-container::after {
+        content: '📥 松开：复制到当前文件夹';
+        position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
+        padding: 8px 16px; border-radius: 6px;
+        background: var(--background-primary); border: 1px solid var(--interactive-accent);
+        color: var(--text-accent); font-size: 13px; pointer-events: none; opacity: 0.95;
+      }
       .de-item.band-hover { background: rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.25) !important; }
       .de-icon { font-size: 16px; line-height: 1; flex-shrink: 0; width: 22px; text-align: center; }
       .de-thumb { width: 32px; height: 32px; object-fit: cover; border-radius: 3px; flex-shrink: 0; }
