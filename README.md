@@ -1,8 +1,12 @@
 # Drive Opener
 
+English | [简体中文](README.zh-CN.md)
+
 A file explorer right inside your Obsidian sidebar.
 
 Browse all your drives and folders, open and preview files, compress archives, batch rename, and manage WPS Office tasks — without ever leaving Obsidian.
+
+![Drive Opener — This PC view](screenshots/this-pc.png)
 
 ## Features
 
