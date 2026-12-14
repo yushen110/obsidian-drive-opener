@@ -1,9 +1,9 @@
 {
   "id": "drive-opener",
   "name": "Drive Opener",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "minAppVersion": "0.15.0",
-  "description": "Browse and manage your local files directly inside Obsidian — like a file explorer in your sidebar.",
+  "description": "A file explorer in your sidebar: browse all drives, preview files, compress archives, and batch rename.",
   "author": "yushen110",
   "authorUrl": "https://github.com/yushen110",
   "isDesktopOnly": true
