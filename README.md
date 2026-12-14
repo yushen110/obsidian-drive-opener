@@ -7,23 +7,24 @@ Browse all your drives and folders, open and preview files, compress archives, b
 ## Features
 
 **📂 File Browsing**
-- Graphical drive selector, also supports manual path input
-- Search & filter files recursively
-- Inline preview for images, PDFs, and text files
-- Multi-select with Ctrl+click or rubber-band drag
-- Drag & drop files between folders or out to external windows
+- macOS-style toolbar with breadcrumb path, sidebar and status bar
+- List view (name / date / size / type, sortable) and icon grid view
+- Graphical drive selector with free-space meters; supports manual path input and UNC paths
+- Recursive search, preview panel, and quick look
+- Multi-select with Ctrl+click, Shift range or rubber-band drag
+- Inline rename (F2), full keyboard navigation
+- Pinned folders, drag & drop files between folders or out to external windows
 
 **🗜️ Compression & Extraction**
-- Compress files/folders to ZIP / 7z / RAR
-- Extract ZIP / 7z / RAR / TAR / GZ / BZ2 and more
-- Uses 7-Zip when available (better compatibility & compression), falls back to PowerShell / Windows tar
+- Compress files/folders to ZIP or 7z
+- Extract ZIP / 7z / RAR / TAR / GZ / BZ2 / XZ and more
+- Uses 7-Zip when available (better compatibility & compression), falls back to Windows tar / PowerShell
 
-**🖨️ WPS Office Integration**
+**🖨️ WPS Office Integration** (requires WPS Office; some features require WPS Pro)
 - One-click Word / Excel / PPT to PDF conversion
 - Merge multiple PDFs into one
-- Split PDF by pages
 - Batch print Office & PDF files
-- Format conversion: DOCX ⇄ PDF ⇄ TXT, XLSX ⇄ CSV
+- Format conversion per app capability: DOCX ⇄ PDF / TXT, XLSX ⇄ PDF / CSV, PPTX ⇄ PDF
 
 **✏️ Batch Rename**
 - Find & replace (supports regular expressions)
@@ -32,26 +33,27 @@ Browse all your drives and folders, open and preview files, compress archives, b
 
 **📋 Multi-Clipboard**
 - Store multiple copy/cut operations, paste selectively
-- Also writes to the system clipboard — paste into Windows Explorer directly
+- Writes real `CF_HDROP` files to the system clipboard — paste into Explorer, WeChat, Word, etc.
+- Paste files copied in Explorer (copy or cut semantics preserved)
 
 **📎 More**
 - Create new folder / text file / Word / Excel
 - Insert file link or folder index into your current note
-- Move to Recycle Bin (with external drive safety warning)
-- Rename with F2 shortcut
+- Move to Recycle Bin (with a warning for drives without a reliable Recycle Bin)
+- Batch rename with regex and presets
 
 ### Prerequisites (optional)
 
-- **7-Zip** — enables 7z/RAR compression and broader format support
+- **7-Zip** — enables 7z compression and broader extraction support (RAR, XZ, etc.)
 - **WPS Office** — enables document conversion, PDF merge/split, batch printing
 
 ## Installation
 
-### From Obsidian Community Plugin Marketplace
-Search for **"Drive Opener"** in Obsidian → Settings → Community plugins → Browse.
-
 ### Manual install
-Download `main.js` and `manifest.json` from the [latest release](https://github.com/yushen110/obsidian-drive-opener/releases), place them in `.obsidian/plugins/drive-opener/`, and enable the plugin in Obsidian settings.
+
+1. Download `main.js` and `manifest.json` from the [latest release](https://github.com/yushen110/obsidian-drive-opener/releases).
+2. Create the folder `.obsidian/plugins/drive-opener/` in your vault and put both files inside.
+3. Reload Obsidian and enable **Drive Opener** in Settings → Community plugins.
 
 ## Requirements
 

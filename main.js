@@ -1,64 +1,133 @@
-const { Plugin, ItemView, Menu, Notice, MarkdownView, Modal, Setting, TFile, TFolder } = require('obsidian');
-const { readdirSync, statSync, lstatSync, existsSync, copyFileSync, renameSync, unlinkSync, rmdirSync, mkdirSync, readFileSync, writeFileSync, createReadStream, openSync, readSync, closeSync } = require('fs');
+'use strict';
+/* ===================================================================
+   Drive Opener — Obsidian 内置文件管理器
+
+   结构：① 工具函数 ② 系统集成（剪贴板 / 回收站 / 盘符 / 压缩 / WPS）
+        ③ 弹窗 ④ 文件浏览器视图 ⑤ 插件入口与样式
+
+   关键设计：
+   - 剪贴板 / 回收站 / 打开文件一律走 Electron 原生 API（同步、零延时），
+     PowerShell 只作为兜底；旧实现每次复制粘贴都冷启动一个 PowerShell（1.1~1.5 秒），
+     是「复制粘贴有延时」「资源管理器复制的东西粘不进来」的根因。
+   - PowerShell 输出统一用 base64(UTF-8) 回传，彻底避开控制台代码页（GBK）乱码。
+   - 所有外部命令用 spawn + 参数数组，不经 cmd.exe，杜绝注入与引号转义问题。
+   =================================================================== */
+const { Plugin, ItemView, Menu, Notice, MarkdownView, Modal, Setting, TFile, Scope, setIcon } = require('obsidian');
+const {
+  readdirSync, statSync, lstatSync, existsSync, copyFileSync, renameSync, unlinkSync, rmdirSync,
+  mkdirSync, readFileSync, writeFileSync, createReadStream, createWriteStream, openSync, readSync, closeSync,
+} = require('fs');
 const { join, dirname, extname, basename, resolve } = require('path');
-const { exec, execSync, spawn } = require('child_process');
+const { pathToFileURL } = require('url');
+const { spawn } = require('child_process');
 const os = require('os');
+const fsp = require('fs').promises;
+
 const VIEW_TYPE = 'drive-explorer';
+const STORAGE_KEY = 'drive-opener:pinned';
 
 /* ===================================================================
-   全局文件剪贴板（多点粘贴支持）
+   ① 工具函数
    =================================================================== */
-const fileClipboard = {
-  _items: [], // { sources: string[], action: 'copy'|'cut', timestamp: number }
-  get items() { return this._items; },
-  push(sources, action) {
-    this._items.unshift({ sources: [...sources], action, timestamp: Date.now() });
-    if (this._items.length > 10) this._items.pop();
-  },
-  clear() { this._items = []; },
-  remove(idx) { this._items.splice(idx, 1); },
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+
+/** Electron 渲染进程模块（Obsidian 桌面端可用；移动端/网页端返回 null） */
+function electron() {
+  try { return require('electron'); } catch (_) { return null; }
+}
+
+/** 路径规范化（统一反斜杠、消解 . 与 ..、去尾部分隔符、小写）——仅用于比较，不用于拼接 */
+function normPath(p) {
+  let s = String(p || '').replace(/\//g, '\\');
+  try { s = resolve(s); } catch (_) { /* 非法路径按原文比较 */ }
+  return s.replace(/\\+$/, '').toLowerCase();
+}
+function samePath(a, b) { return normPath(a) === normPath(b); }
+
+/** target 是否等于 src 或位于 src 内部（按路径段比较，D:\a 不会误判 D:\ab） */
+function isPathInside(target, src) {
+  if (!target || !src) return false;
+  const t = normPath(target), s = normPath(src);
+  return t === s || t.startsWith(s + '\\');
+}
+
+/** HTML 转义（文件名来自网络盘/聊天软件/解压产物，属不可信输入） */
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/** Markdown 文本转义（防止文件名里的 ` ] ( ) 破坏链接/代码块结构） */
+function escapeMd(s) {
+  return String(s).replace(/([\\`*_\[\]()<>])/g, '\\$1');
+}
+
+/** 只读文件开头 N 字节（预览大文件用；整文件 readFileSync 会把渲染进程读爆） */
+function readTextHead(p, maxBytes = 300000) {
+  const fd = openSync(p, 'r');
+  try {
+    const buf = Buffer.alloc(maxBytes);
+    const n = readSync(fd, buf, 0, maxBytes, 0);
+    return buf.subarray(0, n).toString('utf8');
+  } finally {
+    try { closeSync(fd); } catch (_) { /* 忽略 */ }
+  }
+}
+
+function formatSize(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  const i = Math.min(units.length - 1, Math.floor(Math.log(bytes) / Math.log(1024)));
+  const v = bytes / Math.pow(1024, i);
+  return (i === 0 ? v : parseFloat(v.toFixed(v >= 100 ? 0 : 1))) + ' ' + units[i];
+}
+
+function formatDate(d) {
+  if (!d) return '';
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/* ---------- 文件类型 ---------- */
+const EXT = {
+  image: new Set(['.jpg', '.jpeg', '.png', '.gif', '.bmp', '.webp', '.svg', '.ico', '.tif', '.tiff', '.heic', '.avif']),
+  text: new Set(['.md', '.txt', '.csv', '.tsv', '.json', '.xml', '.yaml', '.yml', '.log', '.ini', '.cfg', '.conf']),
+  office: new Set(['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx']),
+  pdf: new Set(['.pdf']),
+  archive: new Set(['.zip', '.7z', '.rar', '.tar', '.gz', '.bz2', '.xz', '.tgz', '.iso']),
+  audio: new Set(['.mp3', '.wav', '.flac', '.aac', '.m4a', '.ogg', '.wma']),
+  video: new Set(['.mp4', '.avi', '.mkv', '.mov', '.wmv', '.flv', '.webm', '.m4v']),
+  code: new Set(['.js', '.ts', '.jsx', '.tsx', '.py', '.java', '.c', '.cpp', '.h', '.cs', '.go', '.rs', '.php', '.rb', '.sh', '.bat', '.ps1', '.vbs', '.html', '.htm', '.css', '.scss', '.sql', '.vue']),
+  exe: new Set(['.exe', '.msi', '.bat', '.cmd', '.com']),
 };
+const extOf = (name) => extname(String(name || '')).toLowerCase();
+const hasExt = (name, set) => set.has(extOf(name));
+const isImageFile = (n) => hasExt(n, EXT.image);
+const isTextFile = (n) => hasExt(n, EXT.text) || hasExt(n, EXT.code);
+const isOfficeFile = (n) => hasExt(n, EXT.office);
+const isPDFFile = (n) => hasExt(n, EXT.pdf);
+const isArchiveFile = (n) => hasExt(n, EXT.archive);
 
-/* ===================================================================
-   工具函数
-   =================================================================== */
-/** 安全执行 PowerShell 脚本：写入临时 .ps1 文件 + -File 执行，避免命令注入 */
-function runPowershell(script) {
-  return new Promise((resolve, reject) => {
-    const tmpFile = join(os.tmpdir(), `de_ps_${Date.now()}_${Math.random().toString(36).slice(2)}.ps1`);
-    // UTF-8 BOM 防止 Windows PowerShell 5.1 按 ANSI(GBK) 误读中文路径
-    writeFileSync(tmpFile, '﻿' + script.replace(/\r\n/g, '\n').replace(/\r/g, '\n'), { encoding: 'utf8' });
-    const ps = spawn('powershell', ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-File', tmpFile],
-      { windowsHide: true, timeout: 30000 });
-    const chunks = []; const errChunks = [];
-    ps.stdout.on('data', d => chunks.push(d));
-    ps.stderr.on('data', d => errChunks.push(d));
-    ps.on('close', code => {
-      try { unlinkSync(tmpFile); } catch {}
-      const out = Buffer.concat(chunks).toString('utf8').trim();
-      if (code === 0) return resolve(out);
-      const errDetail = errChunks.length ? Buffer.concat(errChunks).toString('utf8').trim() : '';
-      reject(new Error(errDetail || out || `exit code ${code}`));
-    });
-    ps.on('error', err => { try { unlinkSync(tmpFile); } catch {} reject(err); });
-  });
-}
-
-function isOfficeFile(name) {
-  return ['.doc', '.docx', '.xls', '.xlsx', '.ppt', '.pptx'].includes(extname(name).toLowerCase());
-}
-function isPDFFile(name) {
-  return extname(name).toLowerCase() === '.pdf';
-}
-function isImageFile(name) {
-  return ['.jpg','.jpeg','.png','.gif','.bmp','.webp','.svg'].includes(extname(name).toLowerCase());
-}
-function isTextFile(name) {
-  return ['.md','.txt','.csv','.json','.xml','.yaml','.yml','.log','.ini','.cfg'].includes(extname(name).toLowerCase());
+const KIND_NAMES = {
+  '.md': 'Markdown 文档', '.txt': '文本文档', '.pdf': 'PDF 文档',
+  '.doc': 'Word 文档', '.docx': 'Word 文档', '.xls': 'Excel 工作表', '.xlsx': 'Excel 工作表',
+  '.ppt': 'PowerPoint 演示文稿', '.pptx': 'PowerPoint 演示文稿',
+  '.jpg': 'JPEG 图像', '.jpeg': 'JPEG 图像', '.png': 'PNG 图像', '.gif': 'GIF 图像',
+  '.webp': 'WebP 图像', '.svg': 'SVG 图像', '.bmp': 'BMP 图像',
+  '.zip': 'ZIP 压缩包', '.7z': '7-Zip 压缩包', '.rar': 'RAR 压缩包', '.tar': 'TAR 归档',
+  '.mp3': 'MP3 音频', '.wav': 'WAV 音频', '.flac': 'FLAC 音频',
+  '.mp4': 'MP4 视频', '.mkv': 'MKV 视频', '.avi': 'AVI 视频', '.mov': 'QuickTime 视频',
+  '.exe': '应用程序', '.msi': '安装程序', '.json': 'JSON 文件', '.csv': 'CSV 文件',
+  '.html': 'HTML 文档', '.js': 'JavaScript 文件', '.py': 'Python 文件',
+};
+function fileKind(name, isDir) {
+  if (isDir) return '文件夹';
+  const e = extOf(name);
+  return KIND_NAMES[e] || (e ? `${e.slice(1).toUpperCase()} 文件` : '文件');
 }
 
+/** 目标目录里不重名的路径（重名自动加 (1)、(2)…，绝不覆盖已有文件） */
 function safeDestPath(srcPath, destDir) {
-  let name = basename(srcPath);
+  const name = basename(srcPath);
   let dest = join(destDir, name);
   if (!existsSync(dest)) return dest;
   const ext = extname(name);
@@ -71,25 +140,499 @@ function safeDestPath(srcPath, destDir) {
   return join(destDir, `${base} (${Date.now()}_${Math.random().toString(36).slice(2, 6)})${ext}`);
 }
 
-function copyDirRecursive(src, dest) {
-  // 优先使用 robocopy（Windows 原生，速度远超 node fs 逐文件复制）
-  return copyDirWithRobocopy(src, dest);
+/* ===================================================================
+   ② 系统集成
+   =================================================================== */
+
+/** 解码控制台输出：PowerShell 的 stderr 走控制台代码页（中文系统 = GBK），按 UTF-8 读会乱码 */
+function decodeConsoleText(buf) {
+  try { return new TextDecoder('utf-8', { fatal: true }).decode(buf); } catch (_) { /* 非 UTF-8 */ }
+  try { return new TextDecoder('gbk').decode(buf); } catch (_) { return buf.toString('utf8'); }
 }
 
-/** robocopy 文件夹复制（异步，不阻塞 UI，大目录快 5-10 倍） */
+/* ---------- PowerShell（兜底通道） ---------- */
+/**
+ * 安全执行 PowerShell：写入临时 .ps1（带 UTF-8 BOM）+ spawn 参数数组执行。
+ * 输出经 base64(UTF-8) 回传：powershell.exe 被重定向时 stdout 走控制台代码页（中文系统=GBK），
+ * 直接读 stdout 中文必乱码；base64 是纯 ASCII，两端编码完全可控。
+ */
+function runPowershell(script, { sta = false, timeout = 30000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const tmpFile = join(os.tmpdir(), `de_ps_${Date.now()}_${Math.random().toString(36).slice(2)}.ps1`);
+    const body = [
+      "$ProgressPreference = 'SilentlyContinue'",
+      '$__out = & {',
+      script,
+      '} | Out-String',
+      '[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($__out))',
+    ].join('\r\n');
+    try {
+      // UTF-8 BOM 防止 Windows PowerShell 5.1 按 ANSI(GBK) 误读脚本里的中文路径
+      writeFileSync(tmpFile, '\uFEFF' + body, 'utf8');
+    } catch (e) { return reject(e); }
+    const args = ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NonInteractive'];
+    if (sta) args.push('-STA'); // Clipboard API 要求 STA 线程模型
+    args.push('-File', tmpFile);
+    const ps = spawn('powershell', args, { windowsHide: true, timeout });
+    const chunks = [], errChunks = [];
+    ps.stdout.on('data', d => chunks.push(d));
+    ps.stderr.on('data', d => errChunks.push(d));
+    const cleanup = () => { try { unlinkSync(tmpFile); } catch (_) { /* 忽略 */ } };
+    ps.on('close', code => {
+      cleanup();
+      const raw = Buffer.concat(chunks).toString('ascii').trim();
+      let out = '';
+      if (raw) {
+        try { out = Buffer.from(raw, 'base64').toString('utf8').trim(); }
+        catch (_) { out = raw; }
+      }
+      if (code === 0) return resolve(out);
+      const errText = errChunks.length ? decodeConsoleText(Buffer.concat(errChunks)).trim() : '';
+      reject(new Error(errText || out || `PowerShell 退出码 ${code}`));
+    });
+    ps.on('error', err => { cleanup(); reject(err); });
+  });
+}
+
+/* ---------- 常驻 PowerShell 桥 ---------- */
+const bridgeError = (msg) => { const e = new Error(msg); e.bridge = true; return e; };
+
+/**
+ * 文件级剪贴板必须写系统预定义格式 CF_HDROP（id 15），资源管理器/微信/Word 读的就是它。
+ * ⚠️ 2026-12-14 实测（本机 Obsidian 1.12.7）：Electron 的 clipboard.writeFileList / writeBuffer('FileNameW')
+ *    写的是私有注册格式 FileNameW（id 49159），CF_HDROP 是空的——微信和资源管理器都看不到文件；
+ *    更糟的是用同一个私有格式读回校验会「假通过」。writeBuffer('CF_HDROP') 也不行：
+ *    RegisterClipboardFormat("CF_HDROP") 在本机返回的是另一个私有 id（50785），不是 15。
+ *    结论：文件级剪贴板只能用 PowerShell 的 SetFileDropList。
+ *
+ * 但每次冷启动一个 PowerShell 要 1.1~1.5 秒（最初的「复制有延时」就是这么来的），
+ * 所以这里起一个常驻的隐藏 PowerShell：首次用时启动（约 1.5 秒，打开文件夹时就在后台预热），
+ * 之后每条命令只要几十毫秒；空闲 5 分钟自动退出，插件卸载时也会关掉。
+ * 协议：Node 写一行 base64(UTF-8 脚本) → PowerShell 执行后回一行 base64(UTF-8 输出)（出错回 'ERR:'+base64），
+ * 全程纯 ASCII，不受控制台代码页（GBK）影响，也不需要临时 JSON 文件。
+ */
+const BRIDGE_IDLE_MS = 5 * 60 * 1000;
+let _bridge = null;
+let _bridgeIdleTimer = null;
+let _bridgeChain = Promise.resolve();
+
+const BRIDGE_SCRIPT = [
+  "$ErrorActionPreference = 'Stop'",
+  "$ProgressPreference = 'SilentlyContinue'",
+  "[Console]::OutputEncoding = [System.Text.Encoding]::ASCII",
+  "Write-Output 'READY'",
+  'while ($true) {',
+  '  $line = [Console]::In.ReadLine()',
+  "  if ($line -eq $null -or $line -eq 'QUIT') { break }",
+  "  $res = ''",
+  '  try {',
+  '    $cmd = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String($line))',
+  '    $out = & ([scriptblock]::Create($cmd)) | Out-String',
+  '    $res = [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($out))',
+  '  } catch {',
+  "    $res = 'ERR:' + [System.Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($_.Exception.Message))",
+  '  }',
+  '  Write-Output $res',
+  '}',
+].join('\r\n');
+
+function killBridge(b) {
+  try { if (b.tmp) unlinkSync(b.tmp); } catch (_) { /* 忽略 */ }
+  b.tmp = null;
+  try { if (b.proc) b.proc.kill(); } catch (_) { /* 忽略 */ }
+}
+
+function stopBridge() {
+  if (_bridgeIdleTimer) { clearTimeout(_bridgeIdleTimer); _bridgeIdleTimer = null; }
+  const b = _bridge;
+  _bridge = null;
+  if (!b) return;
+  try { b.proc.stdin.write('QUIT\n'); } catch (_) { /* 忽略 */ }
+  setTimeout(() => killBridge(b), 500); // 给它一点时间自己退出
+}
+
+function resetBridgeIdle() {
+  if (_bridgeIdleTimer) clearTimeout(_bridgeIdleTimer);
+  _bridgeIdleTimer = setTimeout(stopBridge, BRIDGE_IDLE_MS);
+}
+
+function startBridge() {
+  if (_bridge) return _bridge.ready;
+  const b = { proc: null, ready: null, pending: null, buf: '', tmp: null };
+  _bridge = b;
+  b.ready = new Promise((resolve, reject) => {
+    const tmpFile = join(os.tmpdir(), `de_bridge_${Date.now()}_${Math.random().toString(36).slice(2)}.ps1`);
+    try {
+      // UTF-8 BOM 防止 Windows PowerShell 5.1 按 ANSI(GBK) 误读脚本
+      writeFileSync(tmpFile, '﻿' + BRIDGE_SCRIPT, 'utf8');
+    } catch (e) { _bridge = null; return reject(bridgeError(`无法写入桥脚本：${e.message}`)); }
+    b.tmp = tmpFile;
+    // -STA 必须：Clipboard API 要求 STA 线程模型
+    const proc = spawn('powershell', ['-ExecutionPolicy', 'Bypass', '-NoProfile', '-NonInteractive', '-STA', '-File', tmpFile], { windowsHide: true });
+    b.proc = proc;
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      if (_bridge === b) _bridge = null;
+      killBridge(b);
+      reject(bridgeError('PowerShell 桥启动超时'));
+    }, 20000);
+    const fail = (err) => {
+      if (_bridge === b) _bridge = null;
+      killBridge(b);
+      if (!settled) { settled = true; clearTimeout(timer); reject(bridgeError(err && err.message ? err.message : 'PowerShell 桥已退出')); }
+      if (b.pending) { const p = b.pending; b.pending = null; p(null); }
+    };
+    proc.stdout.setEncoding('ascii');
+    proc.stdout.on('data', (chunk) => {
+      b.buf += chunk;
+      let i;
+      while ((i = b.buf.indexOf('\n')) >= 0) {
+        const line = b.buf.slice(0, i).replace(/\r$/, '');
+        b.buf = b.buf.slice(i + 1);
+        if (!settled) { if (line === 'READY') { settled = true; clearTimeout(timer); resolve(); } continue; }
+        if (b.pending) { const p = b.pending; b.pending = null; p(line); }
+      }
+    });
+    proc.stderr.on('data', () => { /* 错误已通过 ERR: 行回传 */ });
+    proc.stdin.on('error', () => { /* 进程已退出，由 close 处理 */ });
+    proc.on('error', fail);
+    proc.on('close', () => fail(null));
+  });
+  return b.ready;
+}
+
+/** 在常驻桥上执行一段 PowerShell（串行，一次一条）→ UTF-8 输出 */
+function bridgeRun(script, timeout = 15000) {
+  const run = () => startBridge().then(() => new Promise((resolve, reject) => {
+    const b = _bridge;
+    if (!b || !b.proc) return reject(bridgeError('PowerShell 桥不可用'));
+    const timer = setTimeout(() => {
+      if (!b.pending) return;
+      b.pending = null;
+      if (_bridge === b) _bridge = null;
+      killBridge(b);
+      reject(bridgeError('PowerShell 桥超时'));
+    }, timeout);
+    b.pending = (line) => {
+      clearTimeout(timer);
+      if (line === null) return reject(bridgeError('PowerShell 桥已退出'));
+      if (line.startsWith('ERR:')) return reject(new Error(Buffer.from(line.slice(4), 'base64').toString('utf8').trim() || 'PowerShell 执行失败'));
+      resolve(Buffer.from(line, 'base64').toString('utf8').trim());
+    };
+    try { b.proc.stdin.write(Buffer.from(script, 'utf8').toString('base64') + '\n'); }
+    catch (e) { clearTimeout(timer); b.pending = null; reject(bridgeError(e.message)); }
+    resetBridgeIdle();
+  }));
+  const p = _bridgeChain.then(run, run);
+  _bridgeChain = p.catch(() => {});
+  return p;
+}
+
+/** 后台预热（打开文件夹时调用，等用户按 Ctrl+C 时桥已经热了） */
+function warmBridge() { startBridge().catch(() => {}); }
+
+/** 优先走常驻桥（热态几十毫秒）；桥本身出问题才退回一次性 PowerShell（约 1 秒） */
+function psExec(script, opts = {}) {
+  return bridgeRun(script, opts.timeout || 15000).catch((err) => {
+    if (err && err.bridge) return runPowershell(script, opts);
+    throw err; // 脚本自己报的错（如剪贴板被占用）直接抛出，不重复执行
+  });
+}
+
+/* ---------- 系统剪贴板（CF_HDROP 文件列表） ---------- */
+function samePathSet(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  const sa = a.map(normPath).sort(), sb = b.map(normPath).sort();
+  return sa.every((p, i) => p === sb[i]);
+}
+
+/** 系统剪贴板写入串行队列：连续按 Ctrl+C 时，保证最后一次复制最终生效 */
+let _osClipboardChain = Promise.resolve();
+
+/**
+ * 把文件写入系统剪贴板（CF_HDROP）：SetFileDropList，带重试，覆盖微信/WPS 对剪贴板的短暂占用。
+ * cut = true 时同时写入 Preferred DropEffect = MOVE，资源管理器粘贴时按「移动」处理。
+ * 每次写入后都在同一脚本里读回校验：条数不一致即视为失败并重试。
+ */
+function copyFilesToOsClipboardPS(paths, cut = false) {
+  return psExec(`
+    Add-Type -AssemblyName System.Windows.Forms
+    $list = New-Object System.Collections.Specialized.StringCollection
+    ${paths.map(p => `[void]$list.Add('${p.replace(/'/g, "''")}')`).join('\n    ')}
+    $ok = $false; $lastErr = ''
+    for ($i = 0; $i -lt 6; $i++) {
+      try {
+        if (${cut ? '$true' : '$false'}) {
+          $data = New-Object System.Windows.Forms.DataObject
+          $data.SetFileDropList($list)
+          $ms = New-Object System.IO.MemoryStream
+          $ms.Write([BitConverter]::GetBytes([int]2), 0, 4)
+          $data.SetData('Preferred DropEffect', $ms)
+          [System.Windows.Forms.Clipboard]::SetDataObject($data, $true)
+        } else {
+          [System.Windows.Forms.Clipboard]::SetFileDropList($list)
+        }
+        $back = [System.Windows.Forms.Clipboard]::GetFileDropList()
+        if ($back -ne $null -and $back.Count -eq $list.Count) { $ok = $true; break }
+        $lastErr = '写入后读回不一致'
+      } catch { $lastErr = $_.Exception.Message }
+      Start-Sleep -Milliseconds 150
+    }
+    if ($ok) { Write-Output 'OK' } else { Write-Output ('ERR:' + $lastErr) }
+  `, { sta: true, timeout: 20000 }).then(out => {
+    if (out.trim() === 'OK') return;
+    throw new Error(out.startsWith('ERR:') ? out.slice(4) : (out || '未知错误'));
+  });
+}
+
+/**
+ * 把文件本体写入系统剪贴板（资源管理器/微信/Word 里粘贴出来就是文件）。
+ * 只能走 PowerShell（原因见「常驻 PowerShell 桥」注释：Electron 写不出真正的 CF_HDROP）；
+ * 常驻桥热态下几十毫秒，桥不可用时退回一次性 PowerShell（约 1 秒）。
+ * 串行队列：连续按 Ctrl+C 时，保证最后一次复制最终生效。
+ */
+function writeOsFileList(paths, { cut = false } = {}) {
+  const run = () => {
+    if (!paths || paths.length === 0) return Promise.reject(new Error('没有可复制的文件'));
+    return copyFilesToOsClipboardPS(paths, cut);
+  };
+  const p = _osClipboardChain.then(run, run);
+  _osClipboardChain = p.catch(() => {});
+  return p;
+}
+
+/**
+ * 读系统剪贴板里的文件列表 + 是否带「剪切」语义 → { files: string[], cut: boolean }
+ * （资源管理器 Ctrl+C / Ctrl+X 的内容；纯文本/图片读不到文件）。
+ */
+function readOsClipboard() {
+  return psExec(`
+    Add-Type -AssemblyName System.Windows.Forms
+    $out = @(); $cut = $false
+    try { $files = [System.Windows.Forms.Clipboard]::GetFileDropList() } catch { $files = $null }
+    if ($files -ne $null) { foreach ($f in $files) { if ($f) { $out += [string]$f } } }
+    try {
+      $do = [System.Windows.Forms.Clipboard]::GetDataObject()
+      if ($do -ne $null -and $do.GetDataPresent('Preferred DropEffect', $true)) {
+        $ms = $do.GetData('Preferred DropEffect', $true)
+        if ($ms -ne $null) { $b = New-Object byte[] 4; $n = $ms.Read($b, 0, 4); if ($n -ge 4 -and ($b[0] -band 2)) { $cut = $true } }
+      }
+    } catch { }
+    ConvertTo-Json -InputObject ([pscustomobject]@{ files = $out; cut = $cut }) -Compress
+  `, { sta: true, timeout: 20000 }).then(out => {
+    try {
+      const o = JSON.parse(out || '{}');
+      const raw = o.files;
+      const files = (Array.isArray(raw) ? raw : (raw ? [raw] : [])).filter(p => typeof p === 'string' && p && existsSync(p));
+      return { files, cut: !!o.cut };
+    } catch (_) { return { files: [], cut: false }; }
+  }).catch(() => ({ files: [], cut: false }));
+}
+
+/** 复制纯文本到剪贴板（Electron 同步优先；navigator.clipboard 在窗口失焦时会「假成功」） */
+function writeTextToClipboard(text) {
+  const cb = electron() && electron().clipboard;
+  if (cb && typeof cb.writeText === 'function') {
+    try { cb.writeText(text); return true; } catch (_) { /* 继续降级 */ }
+  }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;left:-9999px;top:0;opacity:0;';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch (_) { return false; }
+}
+
+/* ---------- 回收站 ---------- */
+/** 移到回收站：Electron shell.trashItem（原生、即时）→ PowerShell Microsoft.VisualBasic 兜底 */
+async function moveToTrash(p) {
+  const sh = electron() && electron().shell;
+  if (sh && typeof sh.trashItem === 'function') {
+    try { await sh.trashItem(p); return; } catch (_) { /* 落到兜底 */ }
+  }
+  const isDir = lstatSync(p).isDirectory();
+  // PowerShell 单引号字符串里反斜杠不是转义符：只把 ' 翻倍即可（UNC \\server\share 才能正确处理）
+  const psPath = p.replace(/'/g, "''");
+  const out = await runPowershell(`
+    Add-Type -AssemblyName Microsoft.VisualBasic
+    try {
+      [Microsoft.VisualBasic.FileIO.FileSystem]::Delete${isDir ? 'Directory' : 'File'}('${psPath}', 'OnlyErrorDialogs', 'SendToRecycleBin')
+      Write-Output 'ok'
+    } catch { Write-Output ('ERR:' + $_.Exception.Message) }
+  `);
+  if (out.trim() !== 'ok') throw new Error(out.replace(/^ERR:/, '') || '删除失败');
+}
+
+/* ---------- 打开文件 ---------- */
+function openWithSystem(p) {
+  const sh = electron() && electron().shell;
+  if (sh && typeof sh.openPath === 'function') {
+    // shell.openPath 失败时是 resolve 一个错误字符串（不会 reject）
+    sh.openPath(p).then(err => { if (err) new Notice(`打开失败：${err}`); }).catch(err => new Notice(`打开失败：${err.message || err}`));
+    return;
+  }
+  spawn('cmd', ['/c', 'start', '', p], { windowsHide: true, detached: true }).unref();
+}
+
+/* ---------- 盘符 ---------- */
+const DRIVE_TYPE_NAMES = { 1: '未知', 2: '可移动磁盘', 3: '本地磁盘', 4: '网络磁盘', 5: '光盘' };
+let _drivesCache = null, _drivesCacheAt = 0;
+
+/**
+ * 获取系统盘符（异步、带 30 秒缓存；不阻塞 UI）。
+ * 旧实现用 wmic（Win11 24H2 起已被移除）+ 每个盘再 execSync 一次 vol，
+ * 既慢（每次打开视图 2~5 秒）又在 Win11 上丢失卷标/类型；现改用 CIM 一次取全。
+ */
+async function getAvailableDrives(force = false) {
+  if (!force && _drivesCache && Date.now() - _drivesCacheAt < 30000) return _drivesCache;
+  let drives = [];
+  try {
+    const out = await runPowershell(`
+      $list = @()
+      try { $disks = Get-CimInstance Win32_LogicalDisk -ErrorAction Stop } catch { $disks = @() }
+      foreach ($d in $disks) {
+        $list += [pscustomobject]@{
+          path  = [string]$d.DeviceID + '\\'
+          type  = [int]$d.DriveType
+          label = [string]$d.VolumeName
+          size  = [int64]$d.Size
+          free  = [int64]$d.FreeSpace
+        }
+      }
+      ConvertTo-Json -InputObject $list -Compress
+    `, { timeout: 15000 });
+    if (out) {
+      const parsed = JSON.parse(out);
+      drives = (Array.isArray(parsed) ? parsed : [parsed])
+        .filter(d => d && typeof d.path === 'string' && /^[A-Za-z]:\\$/.test(d.path))
+        .map(d => ({
+          path: d.path,
+          type: DRIVE_TYPE_NAMES[d.type] || '磁盘',
+          label: (d.label || '').trim(),
+          size: Number(d.size) || 0,
+          free: Number(d.free) || 0,
+        }));
+    }
+  } catch (_) { /* 走兜底 */ }
+  if (drives.length === 0) {
+    for (let c = 67; c <= 90; c++) {
+      const letter = String.fromCharCode(c) + ':\\';
+      try { if (existsSync(letter)) drives.push({ path: letter, type: '本地磁盘', label: '', size: 0, free: 0 }); } catch (_) { /* 忽略 */ }
+    }
+  }
+  drives.sort((a, b) => a.path.localeCompare(b.path));
+  _drivesCache = drives;
+  _drivesCacheAt = Date.now();
+  return drives;
+}
+
+/* ---------- 7-Zip ---------- */
+let _7zPath; // undefined = 未探测；null = 未安装
+const SEVEN_ZIP_STD_PATHS = [
+  'C:\\Program Files\\7-Zip\\7z.exe',
+  'C:\\Program Files (x86)\\7-Zip\\7z.exe',
+  join(os.homedir(), 'scoop\\apps\\7zip\\current\\7z.exe'),
+];
+/** 同步取 7z 路径：只查标准安装位置（existsSync，零阻塞）；PATH 里的由后台探测补齐 */
+function find7zPath() {
+  if (_7zPath !== undefined) return _7zPath;
+  for (const p of SEVEN_ZIP_STD_PATHS) {
+    try { if (existsSync(p)) { _7zPath = p; return _7zPath; } } catch (_) { /* 忽略 */ }
+  }
+  return null;
+}
+/** 后台探测 PATH 里的 7z（异步，不阻塞 UI；插件加载后调用一次） */
+function probe7zAsync() {
+  if (_7zPath) return Promise.resolve(_7zPath);
+  return new Promise((resolve) => {
+    let out = '';
+    const ps = spawn('where', ['7z'], { windowsHide: true, timeout: 3000 });
+    ps.stdout.on('data', d => { out += d.toString(); });
+    ps.on('error', () => resolve(null));
+    ps.on('close', () => {
+      const first = out.trim().split(/\r?\n/)[0];
+      if (first && existsSync(first.trim())) _7zPath = first.trim();
+      else if (_7zPath === undefined) _7zPath = null;
+      resolve(_7zPath || null);
+    });
+  });
+}
+function is7zInstalled() { return !!find7zPath(); }
+
+function run7z(args, timeout = 10 * 60 * 1000) {
+  const bin = find7zPath();
+  if (!bin) return Promise.reject(new Error('未安装 7-Zip'));
+  return new Promise((resolve, reject) => {
+    const ps = spawn(bin, args, { windowsHide: true, timeout });
+    const out = [], err = [];
+    ps.stdout.on('data', d => out.push(d));
+    ps.stderr.on('data', d => err.push(d));
+    ps.on('error', reject);
+    ps.on('close', code => {
+      const stdout = Buffer.concat(out).toString('utf8');
+      const stderr = Buffer.concat(err).toString('utf8');
+      // 7-Zip 退出码：0 成功 / 1 警告（非致命）/ 2+ 致命错误
+      if (code === 0 || code === 1) return resolve(stdout);
+      const detail = (stderr || stdout).split(/\r?\n/).map(l => l.trim()).filter(Boolean).slice(-3).join('；');
+      reject(new Error(detail || `7-Zip 退出码 ${code}`));
+    });
+  });
+}
+const compressWith7z = (targets, archivePath, format = 'zip') =>
+  run7z(['a', `-t${format}`, '-y', archivePath, ...targets]);
+const extractWith7z = (archivePath, outDir) =>
+  run7z(['x', archivePath, `-o${outDir}`, '-y']);
+
+/** Windows 内置 tar 解压（Win10 17063+，比 Expand-Archive 可靠） */
+function extractWithTar(archivePath, outDir) {
+  return new Promise((resolve, reject) => {
+    const ps = spawn('tar', ['-xf', archivePath, '-C', outDir], { windowsHide: true, timeout: 10 * 60 * 1000 });
+    const err = [];
+    ps.stderr.on('data', d => err.push(d));
+    ps.on('error', reject);
+    ps.on('close', code => {
+      if (code === 0) return resolve();
+      reject(new Error(Buffer.concat(err).toString('utf8').trim() || `tar 退出码 ${code}`));
+    });
+  });
+}
+
+/** PowerShell Expand-Archive（最后手段：只支持标准 Deflate） */
+function extractWithPowerShell(archivePath, outDir) {
+  return runPowershell(`
+    try { Expand-Archive -Path '${archivePath.replace(/'/g, "''")}' -DestinationPath '${outDir.replace(/'/g, "''")}' -Force -ErrorAction Stop; Write-Output 'OK' }
+    catch { Write-Output ('ERR:' + $_.Exception.Message) }
+  `).then(out => {
+    const result = out.trim();
+    if (result === 'OK') return;
+    const errMsg = result.replace(/^ERR:/, '');
+    if (/不支持的压缩方法|unsupported compression/i.test(errMsg)) {
+      throw new Error('ZIP 使用了不支持的压缩算法，建议安装 7-Zip 后重试');
+    }
+    throw new Error(errMsg || 'PowerShell 解压失败');
+  });
+}
+
+/* ---------- 文件复制 / 移动 ---------- */
+/** robocopy 文件夹复制（异步不阻塞 UI，大目录比逐文件 fs 快 5~10 倍） */
 function copyDirWithRobocopy(src, dest) {
   return new Promise((resolve, reject) => {
-    // /E 含空目录 /R:1 /W:1 重试 /XJ 不跟随目录联接(防穿出源目录) /NFL /NDL /NJH /NJS 精简输出
+    // /E 含空目录 /R:1 /W:1 重试 /XJ 不跟随目录联接（防穿出源目录） /NFL /NDL /NJH /NJS 精简输出
     const args = [src, dest, '/E', '/R:1', '/W:1', '/XJ', '/NFL', '/NDL', '/NJH', '/NJS'];
-    // 用 spawn 传参数数组（不过 cmd.exe）：路径里的 % & ^ 不会被二次解析
     const ps = spawn('robocopy', args, { windowsHide: true });
     let stderr = '', timedOut = false;
     ps.stderr.on('data', d => { stderr += d.toString(); });
-    const timer = setTimeout(() => { timedOut = true; ps.kill(); }, 30 * 60 * 1000); // 30 分钟兜底
-    ps.on('error', (err) => { clearTimeout(timer); reject(err); }); // robocopy 不存在等
+    const timer = setTimeout(() => { timedOut = true; ps.kill(); }, 30 * 60 * 1000);
+    ps.on('error', err => { clearTimeout(timer); reject(err); }); // robocopy 不存在等
     ps.on('close', (code, signal) => {
       clearTimeout(timer);
-      // robocopy 退出码 0-7 表示成功（0 无变化 / 1 已复制 / 2 有额外项 / 7 有失败但仍完成）
+      // robocopy 退出码 0~7 表示成功。
       // ⚠️ 被 kill / 超时时 code 为 null 而 signal 有值，必须判失败：
       //    旧写法 `err.code > 7` 对 null / 'ENOENT' 恒为 false，会把半份副本当成功，调用方随后删掉源 → 丢数据
       if (timedOut) return reject(new Error('robocopy 超时（30 分钟），已中止'));
@@ -101,22 +644,26 @@ function copyDirWithRobocopy(src, dest) {
   });
 }
 
-/** 异步流式复制单个文件（不阻塞 UI） */
+/** 异步流式复制单个文件（失败时清掉半成品） */
 function copyFileAsync(src, dest) {
   return new Promise((resolve, reject) => {
-    const readStream = createReadStream(src);
-    const writeStream = require('fs').createWriteStream(dest);
-    readStream.on('error', reject);
-    writeStream.on('error', reject);
-    writeStream.on('finish', resolve);
-    readStream.pipe(writeStream);
+    const rs = createReadStream(src);
+    const ws = createWriteStream(dest);
+    const fail = (err) => {
+      rs.destroy(); ws.destroy();
+      try { unlinkSync(dest); } catch (_) { /* 忽略 */ }
+      reject(err);
+    };
+    rs.on('error', fail);
+    ws.on('error', fail);
+    ws.on('finish', resolve);
+    rs.pipe(ws);
   });
 }
 
 /**
- * 同步备用方案：当 robocopy 不可用时回退到 fs。
+ * 同步备用方案（robocopy 不可用时）。
  * ⚠️ 任何一项失败都会抛出：调用方（移动/剪切）据此**保留源文件**。
- *    旧实现只 console.error 后照常返回，调用方接着删源 → 漏拷的文件永久丢失。
  */
 function copyDirRecursiveSync(src, dest) {
   if (!existsSync(dest)) mkdirSync(dest, { recursive: true });
@@ -136,9 +683,8 @@ function copyDirRecursiveSync(src, dest) {
 }
 
 /**
- * 递归删除目录（不进回收站，慎用）。返回未能删除的项数，调用方据此判断源是否真删干净。
- * ⚠️ 必须用 lstatSync：遇到符号链接/目录联接只删链接本身，
- *    旧实现用 statSync 会穿透链接，把**被指向目录里的真实文件**删掉（例如 junction 指向 C:\）。
+ * 递归删除目录（不进回收站，仅用于「移动」的删源与清理半成品）。返回未能删除的项数。
+ * ⚠️ 必须用 lstatSync：遇到符号链接/目录联接只删链接本身，否则 junction 会把操作引到目录树之外。
  */
 function removeDirRecursive(dir) {
   let failed = 0;
@@ -154,839 +700,240 @@ function removeDirRecursive(dir) {
       console.error(`Drive Opener: 删除失败 ${name}: ${e.message}`);
     }
   }
-  if (failed === 0) { try { rmdirSync(dir); } catch { failed++; } }
+  if (failed === 0) { try { rmdirSync(dir); } catch (_) { failed++; } }
   return failed;
 }
 
-/** target 是否等于 src 或位于 src 内部（按路径段比较，D:\a 不会误判 D:\ab） */
-function isPathInside(target, src) {
-  if (!target || !src) return false;
-  const norm = p => String(p).replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-  const t = norm(target), s = norm(src);
-  return t === s || t.startsWith(s + '/');
-}
-
-/** HTML 转义（拖拽 text/html 用；文件名来自网络盘/聊天软件/解压产物，属不可信输入） */
-function escapeHtml(s) {
-  return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-}
-
-/** Markdown 文本转义（防止文件名里的 ` ] ( ) 破坏链接/代码块结构） */
-function escapeMd(s) {
-  return String(s).replace(/([\\`*_\[\]()<>])/g, '\\$1');
-}
-
-/** 只读文件开头 N 字节（预览大文件用；整文件 readFileSync 会把渲染进程读爆） */
-function readTextHead(p, maxBytes = 300000) {
-  const fd = openSync(p, 'r');
-  try {
-    const buf = Buffer.alloc(maxBytes);
-    const n = readSync(fd, buf, 0, maxBytes, 0);
-    return buf.subarray(0, n).toString('utf8');
-  } finally {
-    try { closeSync(fd); } catch (_) {}
-  }
-}
-
-/** 判断路径是否在「无回收站」的外部驱动器上（非 C: / D: 盘） */
-function isExternalDrive(path) {
-  // 仅 C: 和 D: 有可靠的回收站支持，其余盘符（U盘、网络磁盘等）删除即永久
-  return !/^[CD]:\\/i.test(path);
-}
-
-/** 获取系统可用盘符 */
-function getAvailableDrives() {
-  const drives = [];
-  try {
-    const out = execSync('wmic logicaldisk get name,drivetype 2>nul', { encoding: 'utf8', timeout: 5000 });
-    for (const line of out.split('\n')) {
-      const m = line.match(/^([A-Za-z]):\s+(\d+)/);
-      if (m) {
-        const letter = m[1] + ':\\';
-        const type = parseInt(m[2]);
-        let label = '';
-        let sizeInfo = '';
-        try {
-          if (existsSync(letter)) {
-            const s = statSync(letter);
-            sizeInfo = '';
-          }
-          // Get volume label
-          const volOut = execSync(`vol ${letter} 2>nul`, { encoding: 'utf8', timeout: 2000 });
-          const volM = volOut.match(/卷的序列号|Volume in drive/i);
-          const labelM = volOut.match(/^(.+?)\s+\(/m) || volOut.match(/^(.+?)\n/m);
-          if (labelM) label = labelM[1].trim();
-        } catch {}
-        const typeNames = { 2: '可移动磁盘', 3: '本地磁盘', 4: '网络磁盘', 5: '光盘' };
-        drives.push({ path: letter, type: typeNames[type] || '未知', label });
-      }
-    }
-  } catch {}
-  if (drives.length === 0) {
-    // Fallback: try common letters
-    for (let c = 67; c <= 90; c++) { // C: through Z:
-      const letter = String.fromCharCode(c) + ':\\';
-      try { if (existsSync(letter)) drives.push({ path: letter, type: '本地磁盘', label: '' }); } catch {}
+/** 复制单个路径（文件或目录）。失败必抛出，且不留半成品。 */
+async function copyPath(src, dest) {
+  if (!lstatSync(src).isDirectory()) {
+    try { await copyFileAsync(src, dest); return; }
+    catch (_) {
+      try { unlinkSync(dest); } catch (_) { /* 忽略 */ }
+      copyFileSync(src, dest); // 同步兜底，失败抛出
+      return;
     }
   }
-  return drives;
+  try {
+    await copyDirWithRobocopy(src, dest);
+  } catch (_) {
+    try { removeDirRecursive(dest); } catch (_) { /* 忽略 */ } // 清掉 robocopy 的半成品再重来
+    copyDirRecursiveSync(src, dest); // 失败抛出
+  }
 }
 
-/** 检测 7-Zip 是否安装 */
-function is7zInstalled() {
-  try {
-    execSync('where 7z 2>nul', { encoding: 'utf8', timeout: 2000 });
-    return true;
-  } catch {
-    // 也检查标准安装路径（用户可能未将 7-Zip 加入 PATH）
-    const stdPaths = [
-      'C:\\Program Files\\7-Zip\\7z.exe',
-      'C:\\Program Files (x86)\\7-Zip\\7z.exe',
-      join(os.homedir(), 'scoop\\apps\\7zip\\current\\7z.exe'),
-    ];
-    for (const p of stdPaths) {
-      try { if (existsSync(p)) return true; } catch {}
+/** 移动单个路径：同盘 rename → 跨盘/占用时 复制+删源。删源失败会抛出（已复制但源还在）。 */
+async function movePath(src, dest) {
+  try { renameSync(src, dest); return; } catch (_) { /* 跨盘符或被占用 */ }
+  await copyPath(src, dest);
+  if (lstatSync(src).isDirectory()) {
+    const left = removeDirRecursive(src);
+    if (left > 0) throw new Error(`已复制到目标，但源目录还有 ${left} 项未能删除（可能被占用或只读）`);
+  } else {
+    try { unlinkSync(src); } catch (e) { throw new Error(`已复制到目标，但源未删除：${e.message}`); }
+  }
+}
+
+/**
+ * 统一的「复制/移动」入口（粘贴、拖放、系统剪贴板粘贴共用）。
+ * items: [{ src, name? }]；mode: 'copy' | 'move'
+ * 返回 { ok, failed: [{name, error}], skipped: [{name, reason}] }
+ */
+async function transferItems(items, destDir, mode) {
+  const result = { ok: 0, failed: [], skipped: [] };
+  if (!destDir || !existsSync(destDir)) {
+    for (const it of items) result.failed.push({ name: it.name || (it.src ? basename(it.src) : '未知文件'), error: '目标文件夹不存在' });
+    return result;
+  }
+  for (const it of items) {
+    const src = it.src;
+    const label = it.name || (src ? basename(src) : '未知文件');
+    try {
+      if (!src || !existsSync(src)) { result.failed.push({ name: label, error: '源文件不存在（可能已被移动或删除）' }); continue; }
+      if (isPathInside(destDir, src)) { result.skipped.push({ name: label, reason: '不能移动到它自己或它的子目录' }); continue; }
+      // 剪切回原目录 = 空操作（否则会被 safeDestPath 改名成 "xxx (1)"，原名消失）
+      if (mode === 'move' && samePath(dirname(src), destDir)) { result.skipped.push({ name: label, reason: '已在目标文件夹中' }); continue; }
+      const dest = safeDestPath(it.name ? join(destDir, it.name) : src, destDir);
+      if (mode === 'move') await movePath(src, dest);
+      else await copyPath(src, dest);
+      result.ok++;
+    } catch (e) {
+      result.failed.push({ name: label, error: e.message });
     }
-    return false;
   }
+  return result;
 }
 
-/** 查找 7z.exe 的完整路径 */
-function find7zPath() {
-  try {
-    const out = execSync('where 7z 2>nul', { encoding: 'utf8', timeout: 2000 });
-    const lines = out.trim().split('\n');
-    if (lines[0] && existsSync(lines[0].trim())) return lines[0].trim();
-  } catch {}
-  const stdPaths = [
-    'C:\\Program Files\\7-Zip\\7z.exe',
-    'C:\\Program Files (x86)\\7-Zip\\7z.exe',
-    join(os.homedir(), 'scoop\\apps\\7zip\\current\\7z.exe'),
-  ];
-  for (const p of stdPaths) {
-    try { if (existsSync(p)) return p; } catch {}
-  }
-  return '7z'; // fallback to PATH
+/* ---------- WPS Office（COM） ---------- */
+let _wpsInstalled; // undefined = 未探测
+let _wpsProbing = null;
+/** 同步读取 WPS 探测结果（undefined = 还没探测完；绝不在 UI 线程上同步起 COM） */
+function getWpsInstalled() { return _wpsInstalled; }
+/** 异步探测 WPS（结果缓存；COM 冷启动可能几秒，所以不阻塞界面） */
+function probeWpsAsync() {
+  if (_wpsInstalled !== undefined) return Promise.resolve(_wpsInstalled);
+  if (_wpsProbing) return _wpsProbing;
+  _wpsProbing = runPowershell(`
+    try { $a = New-Object -ComObject Kwps.Application; $a.Quit(); Write-Output '1' } catch { Write-Output '0' }
+  `, { timeout: 30000 }).then(out => {
+    _wpsInstalled = out.trim() === '1';
+    return _wpsInstalled;
+  }).catch(() => { _wpsInstalled = false; return false; }).finally(() => { _wpsProbing = null; });
+  return _wpsProbing;
 }
 
-/** 使用 Windows Forms API 将实际文件复制到系统剪贴板 */
-function copyFilesToOsClipboard(paths) {
-  return new Promise((resolve, reject) => {
-    if (!paths || paths.length === 0) return reject(new Error('无文件'));
-    // 写临时 .ps1 脚本，取巧路径引号转义问题
-    const tmpFile = join(os.tmpdir(), `de_clip_${Date.now()}.ps1`);
-    const psLines = [
-      'Add-Type -AssemblyName System.Windows.Forms',
-      '$list = New-Object System.Collections.Specialized.StringCollection',
-      ...paths.map(p => `[void]$list.Add('${p.replace(/'/g, "''")}')`),
-      'try {',
-      '  [System.Windows.Forms.Clipboard]::SetFileDropList($list)',
-      "  Write-Output 'OK'",
-      '} catch {',
-      "  Write-Output ('ERR:' + $_.Exception.Message)",
-      '}',
-    ];
-    // ⚠️ 必须加 UTF-8 BOM：Windows PowerShell 5.1 无 BOM 时按 ANSI (GBK) 读，
-    // 中文/特殊字符路径会乱码导致 SetFileDropList 找不到文件
-    writeFileSync(tmpFile, '﻿' + psLines.join('\r\n'), { encoding: 'utf8' });
-    // -STA 必须：Clipboard API 要求 STA 线程模型
-    const ps = spawn('powershell', ['-ExecutionPolicy', 'Bypass', '-STA', '-NoProfile', '-File', tmpFile],
-      { windowsHide: true, timeout: 15000 });
-    const chunks = []; const errChunks = [];
-    ps.stdout.on('data', d => chunks.push(d));
-    ps.stderr.on('data', d => errChunks.push(d));
-    ps.on('close', code => {
-      try { unlinkSync(tmpFile); } catch {}
-      const out = Buffer.concat(chunks).toString('utf8').trim();
-      if (out === 'OK') return resolve();
-      const errDetail = errChunks.length ? Buffer.concat(errChunks).toString('utf8').trim() : '';
-      const errMsg = out.startsWith('ERR:') ? out.slice(4) : (errDetail || `exit code ${code}`);
-      reject(new Error(errMsg));
-    });
-    ps.on('error', err => { try { unlinkSync(tmpFile); } catch {} reject(err); });
-  });
-}
-/** 读取 Windows 系统剪贴板中的文件列表（CF_HDROP）→ string[] */
-function getOsClipboardFiles() {
-  return new Promise((resolve) => {
-    const stamp = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    const tmpScript = join(os.tmpdir(), `de_clipread_${stamp}.ps1`);
-    const tmpOut = join(os.tmpdir(), `de_clipread_${stamp}.json`);
-    const psLines = [
-      'Add-Type -AssemblyName System.Windows.Forms',
-      '$out = @()',
-      'try {',
-      '  $files = [System.Windows.Forms.Clipboard]::GetFileDropList()',
-      '  if ($files -ne $null) { foreach ($f in $files) { if ($f) { $out += $f } } }',
-      '} catch { }',
-      // ⚠️ 结果写进临时 JSON 文件而不是 stdout：powershell.exe 被重定向时 stdout 是
-      // 控制台代码页(GBK)，中文路径会乱码；显式用 UTF-8 无 BOM 写出，Node 侧直接解析
-      `[System.IO.File]::WriteAllText('${tmpOut.replace(/'/g, "''")}', (ConvertTo-Json -InputObject $out -Compress), (New-Object System.Text.UTF8Encoding($false)))`,
-    ];
-    writeFileSync(tmpScript, '﻿' + psLines.join('\r\n'), { encoding: 'utf8' });
-    // -STA 必须：Clipboard API 要求 STA 线程模型（与 SetFileDropList 同理）
-    const ps = spawn('powershell', ['-ExecutionPolicy', 'Bypass', '-STA', '-NoProfile', '-File', tmpScript],
-      { windowsHide: true, timeout: 15000 });
-    ps.on('close', () => {
-      try { unlinkSync(tmpScript); } catch {}
-      let files = [];
-      try {
-        const raw = readFileSync(tmpOut, 'utf8').trim();
-        if (raw) {
-          const parsed = JSON.parse(raw);
-          files = (Array.isArray(parsed) ? parsed : [parsed])
-            .filter(p => typeof p === 'string' && p && existsSync(p));
-        }
-      } catch (_) {}
-      try { unlinkSync(tmpOut); } catch {}
-      resolve(files);
-    });
-    ps.on('error', () => { try { unlinkSync(tmpScript); } catch {} resolve([]); });
-  });
+/** WPS COM 统一执行：脚本返回 'ok' 视为成功，否则视为错误信息（finally 保证 Quit，不留隐藏进程锁文件） */
+async function runWpsCom(comType, body, { quit = true } = {}) {
+  const script = `
+    $app = $null
+    try {
+      $app = New-Object -ComObject ${comType}
+      $app.Visible = $false
+      ${body}
+      Write-Output 'ok'
+    } catch { Write-Output ('ERR:' + $_.Exception.Message) }
+    finally { if ($app -ne $null) { try { $app.Quit() } catch {} } }
+  `;
+  const out = (await runPowershell(script, { timeout: 120000 })).trim();
+  if (out === 'ok') return;
+  throw new Error(out.replace(/^ERR:/, '') || 'WPS 操作失败');
 }
 
-function compressWith7z(targets, archivePath, format = 'zip') {
-  const targetList = targets.map(t => `"${t}"`).join(' ');
-  const sevenZip = find7zPath();
-  return new Promise((resolve, reject) => {
-    exec(`"${sevenZip}" a -t${format} "${archivePath}" ${targetList}`, { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err && !stdout.includes('Everything is Ok')) return reject(err);
-      resolve(stdout);
-    });
-  });
+const COM = { word: 'Kwps.Application', excel: 'Ket.Application', ppt: 'Kwpp.Application' };
+// SaveAs 格式常量是「按应用」的：Word 的 17 是 PDF，Excel 是 0，PowerPoint 是 32（混用会直接报错）
+const SAVE_AS = {
+  [COM.word]: { pdf: 17, docx: 16, txt: 7 },
+  [COM.excel]: { pdf: 0, xlsx: 51, csv: 6 },
+  [COM.ppt]: { pdf: 32, pptx: 24 },
+};
+function officeComOf(ext) {
+  if (['.doc', '.docx'].includes(ext)) return COM.word;
+  if (['.xls', '.xlsx'].includes(ext)) return COM.excel;
+  if (['.ppt', '.pptx'].includes(ext)) return COM.ppt;
+  return null;
 }
-
-/** 使用 7-Zip 解压（支持 ZIP/7z/RAR/TAR/GZ/BZ2 等几乎所有格式） */
-function extractWith7z(archivePath, outDir) {
-  const sevenZip = find7zPath();
-  return new Promise((resolve, reject) => {
-    exec(`"${sevenZip}" x "${archivePath}" -o"${outDir}" -y`, { maxBuffer: 16 * 1024 * 1024 }, (err, stdout, stderr) => {
-      if (err && !stdout.includes('Everything is Ok')) {
-        // 从 stderr 或 stdout 提取具体错误信息
-        const errMsg = (stderr || stdout || '').split('\n').filter(l => l.trim()).slice(-3).join('; ');
-        return reject(new Error(errMsg || `7z 退出码: ${err.code || '未知'}`));
-      }
-      resolve(stdout);
-    });
-  });
-}
-
-/** 使用 PowerShell Expand-Archive 解压 ZIP（Windows 内建，兼容性有限） */
-function extractWithPowerShell(archivePath, outDir) {
-  return new Promise((resolve, reject) => {
-    const escapedArchive = archivePath.replace(/'/g, "''");
-    const escapedOut = outDir.replace(/'/g, "''");
-    runPowershell(`
-      try { Expand-Archive -Path '${escapedArchive}' -DestinationPath '${escapedOut}' -Force -ErrorAction Stop; Write-Output 'OK' } catch { Write-Output ('ERR:' + $_.Exception.Message) }
-    `).then(stdout => {
-      const result = (stdout || '').trim();
-      if (result === 'OK') return resolve(stdout);
-      const errMsg = result.replace('ERR:', '');
-      if (errMsg.includes('不支持的压缩方法') || errMsg.includes('unsupported compression'))
-        return reject(new Error('ZIP 使用不支持的压缩算法（' + errMsg + '），建议安装 7-Zip 后重试'));
-      reject(new Error(errMsg || 'PowerShell 解压失败'));
-    }).catch(reject);
-  });
-}
-
-/** 使用 Windows 内置 tar 解压 ZIP（Windows 10 17063+，兼容性优于 Expand-Archive） */
-function extractWithTar(archivePath, outDir) {
-  return new Promise((resolve, reject) => {
-    exec(`tar -xf "${archivePath}" -C "${outDir}"`,
-      { maxBuffer: 16 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) reject(new Error((stderr || err.message).trim()));
-        else resolve(stdout);
-      });
-  });
-}
-
-/* ===================================================================
-   WPS 操作
-   =================================================================== */
-function checkWPSInstalled() {
-  try {
-    const out = execSync(
-      'powershell -NoProfile -Command "try{ $a=New-Object -ComObject Kwps.Application; $a.Quit(); Write-Output 1 }catch{ Write-Output 0 }"',
-      { encoding: 'utf8', timeout: 5000 }
-    );
-    return out.trim() === '1';
-  } catch { return false; }
-}
+const psq = (p) => `'${String(p).replace(/'/g, "''")}'`;
+// 三种应用的对象模型不同：Word 是 Documents，Excel 是 Workbooks，PowerPoint 是 Presentations
+const objOf = (com) => (com === COM.excel ? '$wb' : com === COM.ppt ? '$pres' : '$doc');
+const collOf = (com) => (com === COM.excel ? 'Workbooks' : com === COM.ppt ? 'Presentations' : 'Documents');
+const officeOpen = (com, p) => `${objOf(com)} = $app.${collOf(com)}.Open(${psq(p)})`;
+const officeSaveAs = (com, out, fmt) => `${objOf(com)}.SaveAs(${psq(out)}, ${fmt})`;
+const officeClose = (com) => `${objOf(com)}.Close()`;
 
 async function convertToPDF(srcPath) {
-  const ext = extname(srcPath).toLowerCase();
+  const ext = extOf(srcPath);
+  const com = officeComOf(ext);
+  if (!com) { new Notice('不支持的文件格式'); return false; }
   const pdfPath = srcPath.slice(0, -ext.length) + '.pdf';
-  let comType, format;
-  if (['.doc','.docx'].includes(ext))      { comType = 'Kwps.Application'; format = 17; }
-  else if (['.xls','.xlsx'].includes(ext)) { comType = 'Ket.Application';  format = 0; }
-  else if (['.ppt','.pptx'].includes(ext)) { comType = 'Kwpp.Application'; format = 32; }
-  else { new Notice('❌ 不支持的文件格式'); return; }
-  const script = `
-    try {
-      $app = New-Object -ComObject ${comType};
-      $app.Visible = $false;
-      $doc = $app.Documents.Open('${srcPath.replace(/'/g, "''")}');
-      $doc.SaveAs('${pdfPath.replace(/'/g, "''")}', ${format});
-      $doc.Close();
-      $app.Quit();
-      Write-Output 'ok';
-    } catch { Write-Output $_.Exception.Message; }
-  `;
-  const result = await runPowershell(script);
-  if (result === 'ok') new Notice(`✅ 已转换为 PDF: ${basename(pdfPath)}`);
-  else new Notice(`❌ 转换失败: ${result}`);
+  try {
+    await runWpsCom(com, `${officeOpen(com, srcPath)}; ${officeSaveAs(com, pdfPath, SAVE_AS[com].pdf)}; ${officeClose(com)}`);
+    new Notice(`已转换为 PDF：${basename(pdfPath)}`);
+    return true;
+  } catch (e) { new Notice(`转换失败：${e.message}`); return false; }
 }
 
 async function mergePDFs(filePaths) {
   if (filePaths.length < 2) { new Notice('⚠️ 请选择至少 2 个 PDF 文件'); return; }
   const outPath = join(dirname(filePaths[0]), '合并_' + Date.now() + '.pdf');
-  const pathList = filePaths.map(p => `'${p.replace(/'/g, "''")}'`).join(', ');
-  const script = `
-    try {
-      $app = New-Object -ComObject Kwps.Application;
-      $app.Visible = $false;
-      $pdf = $app.PdfMergeDocuments(@(${pathList}));
-      $pdf.SaveAs('${outPath.replace(/'/g, "''")}');
-      $app.Quit();
-      Write-Output 'ok';
-    } catch { Write-Output $_.Exception.Message; }
-  `;
-  const result = await runPowershell(script);
-  if (result === 'ok') new Notice(`✅ PDF 已合并: ${basename(outPath)}`);
-  else new Notice(`❌ 合并失败: ${result}\n提示：WPS 专业版支持 PDF 合并`);
-}
-
-async function splitPDF(filePath) {
-  const ext = extname(filePath).toLowerCase();
-  if (ext !== '.pdf') { new Notice('⚠️ 请选择 PDF 文件'); return; }
-  const outDir = join(dirname(filePath), basename(filePath, '.pdf') + '_拆分');
-  if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true });
   try {
-    // Try WPS COM approach
-    const script = `
+    await runWpsCom(COM.word, `$pdf = $app.PdfMergeDocuments(@(${filePaths.map(psq).join(', ')})); $pdf.SaveAs(${psq(outPath)})`);
+    new Notice(`✅ PDF 已合并: ${basename(outPath)}`);
+  } catch (e) { new Notice(`❌ 合并失败: ${e.message}\n提示：需要 WPS 专业版`); }
+}
+
+/** 无 7-Zip 时用 PowerShell 压缩为 ZIP（5.1 的 Compress-Archive 不接受目录，需先汇总到临时目录） */
+function compressWithPowerShell(targets, zipPath) {
+  return runPowershell(`
+    $sources = @(${targets.map(psq).join(', ')});
+    $dest = ${psq(zipPath)};
+    $hasDir = $false;
+    foreach ($src in $sources) { if (Test-Path $src -PathType Container) { $hasDir = $true; break } }
+    if ($hasDir) {
+      $tempDir = Join-Path $env:TEMP ('de_zip_' + [System.Guid]::NewGuid().ToString('N'));
+      New-Item -ItemType Directory -Path $tempDir -Force | Out-Null;
       try {
-        $app = New-Object -ComObject Kwps.Application;
-        $app.Visible = $false;
-        $pdf = $app.Documents.Open('${filePath.replace(/'/g, "''")}');
-        $total = $pdf.Pages.Count;
-        for($i=1; $i -le $total; $i++) {
-          $out = '${outDir.replace(/'/g, "''")}\\page_' + $i + '.pdf';
-          $pdf.SaveAs($out, 17);  # simplified - actual splitting differs by WPS version
+        foreach ($src in $sources) {
+          $leaf = Split-Path $src -Leaf
+          $target = Join-Path $tempDir $leaf
+          # 跨文件夹多选时可能撞名：撞名的加序号，避免后一项把前一项悄悄盖掉
+          if (Test-Path $target) {
+            $base = [System.IO.Path]::GetFileNameWithoutExtension($leaf); $ext = [System.IO.Path]::GetExtension($leaf); $n = 1
+            do { $target = Join-Path $tempDir ("$base ($n)$ext"); $n++ } while (Test-Path $target)
+          }
+          Copy-Item -Path $src -Destination $target -Recurse -Force
         }
-        $pdf.Close(); $app.Quit();
-        Write-Output $total;
-      } catch { Write-Output 'fail'; }
-    `;
-    const result = await runPowershell(script);
-    if (result !== 'fail') {
-      new Notice(`✅ PDF 已拆分为 ${result} 页: ${basename(outDir)}`);
-      return;
-    }
-  } catch {}
-  // Fallback: use 7-Zip or other method
-  new Notice('PDF 拆分需要 WPS 专业版或 Adobe Acrobat');
-}
-
-async function batchPrint(filePaths) {
-  let success = 0, fail = 0;
-  const failedFiles = [];
-  for (const fp of filePaths) {
-    const ext = extname(fp).toLowerCase();
-    try {
-      if (['.doc','.docx'].includes(ext)) {
-        await runPowershell(`
-          $app = New-Object -ComObject Kwps.Application;
-          $app.Visible = $false;
-          $doc = $app.Documents.Open('${fp.replace(/'/g, "''")}');
-          $doc.PrintOut(); $doc.Close(); $app.Quit();
-        `);
-      } else if (['.xls','.xlsx'].includes(ext)) {
-        await runPowershell(`
-          $app = New-Object -ComObject Ket.Application;
-          $app.Visible = $false;
-          $wb = $app.Workbooks.Open('${fp.replace(/'/g, "''")}');
-          $wb.PrintOut(); $wb.Close(); $app.Quit();
-        `);
-      } else if (['.ppt','.pptx'].includes(ext)) {
-        await runPowershell(`
-          $app = New-Object -ComObject Kwpp.Application;
-          $app.Visible = $false;
-          $ppt = $app.Presentations.Open('${fp.replace(/'/g, "''")}');
-          $ppt.PrintOut(); $ppt.Close(); $app.Quit();
-        `);
-      } else if (ext === '.pdf') {
-        // WPS COM 对 PDF 只能 Open 不能 PrintOut（PDF 走独立阅读组件）
-        // 改用 Windows Shell Print 动词，调用 WPS 注册的打印处理器
-        await runPowershell(`
-          Start-Process -FilePath '${fp.replace(/'/g, "''")}' -Verb Print -Wait;
-        `);
-      }
-      success++;
-    } catch (e) {
-      fail++;
-      failedFiles.push(basename(fp));
-      console.error(`Drive Opener: 打印失败 ${fp}:`, e);
-    }
-  }
-  if (fail > 0) {
-    new Notice(`❌ ${fail} 个文件打印失败:\n${failedFiles.join('\n')}`);
-  }
-  new Notice(`🖨️ 打印完成: ${success} 成功${fail > 0 ? `, ${fail} 失败` : ''}`);
-}
-
-async function batchConvertToPDF(filePaths) {
-  let success = 0, fail = 0;
-  for (const fp of filePaths) {
-    try { await convertToPDF(fp); success++; }
-    catch { fail++; }
-  }
-  new Notice(`✅ 转换完成: ${success} 成功, ${fail} 失败`);
-}
-
-/** 格式互转（Office ↔ PDF ↔ 其他） */
-async function convertFormat(srcPath, targetExt) {
-  const ext = extname(srcPath).toLowerCase();
-  const outPath = srcPath.slice(0, -ext.length) + '.' + targetExt;
-  let comType, saveFormat;
-  if (['.doc','.docx'].includes(ext)) {
-    comType = 'Kwps.Application';
-    if (targetExt === 'pdf') saveFormat = 17;
-    else if (targetExt === 'docx') saveFormat = 16;
-    else if (targetExt === 'txt') saveFormat = 7;
-    else { new Notice(`❌ 不支持转为 .${targetExt}`); return; }
-  } else if (['.xls','.xlsx'].includes(ext)) {
-    comType = 'Ket.Application';
-    if (targetExt === 'pdf') saveFormat = 0;
-    else if (targetExt === 'xlsx') saveFormat = 51;
-    else if (targetExt === 'csv') saveFormat = 6;
-    else { new Notice(`❌ 不支持转为 .${targetExt}`); return; }
-  } else {
-    new Notice('❌ 不支持的源格式'); return;
-  }
-  const script = `
-    try {
-      $app = New-Object -ComObject ${comType};
-      $app.Visible = $false;
-      $doc = $app.Documents.Open('${srcPath.replace(/'/g, "''")}');
-      $doc.SaveAs('${outPath.replace(/'/g, "''")}', ${saveFormat});
-      $doc.Close(); $app.Quit();
-      Write-Output 'ok';
-    } catch { Write-Output $_.Exception.Message; }
-  `;
-  const result = await runPowershell(script);
-  if (result === 'ok') new Notice(`✅ 已转换: ${basename(outPath)}`);
-  else new Notice(`❌ 转换失败: ${result}`);
-}
-
-/** PDF 转为 Word 文档（通过 WPS Writer 打开 PDF 后另存为 DOCX） */
-async function convertPdfToWord(srcPath) {
-  const ext = extname(srcPath).toLowerCase();
-  if (ext !== '.pdf') { new Notice('⚠️ 请选择 PDF 文件'); return; }
-  const wordPath = srcPath.slice(0, -ext.length) + '.docx';
-  if (existsSync(wordPath)) {
-    new Notice('⚠️ 目标文件已存在: ' + basename(wordPath));
-    return;
-  }
-  const script = `
-    try {
-      $app = New-Object -ComObject Kwps.Application;
-      $app.Visible = $false;
-      $doc = $app.Documents.Open('${srcPath.replace(/'/g, "''")}');
-      $doc.SaveAs('${wordPath.replace(/'/g, "''")}', 16);
-      $doc.Close(); $app.Quit();
-      Write-Output 'ok';
-    } catch { Write-Output $_.Exception.Message; }
-  `;
-  const result = await runPowershell(script);
-  if (result === 'ok') new Notice('✅ PDF 已转为 Word: ' + basename(wordPath));
-  else new Notice('❌ 转换失败: ' + result);
-}
-
-/* ===================================================================
-   WPS 工具弹窗（增强版）
-   =================================================================== */
-class WPSToolModal extends Modal {
-  constructor(app, entry, view) {
-    super(app);
-    this.entry = entry;
-    this.view = view;
-    this.filePaths = view.getSelectedPaths().length > 0
-      ? view.getSelectedPaths() : [entry.path];
-    this.wpsInstalled = checkWPSInstalled();
-    this.sevenZInstalled = is7zInstalled();
-  }
-
-  onOpen() {
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.addClass('de-wps-modal');
-    contentEl.style.padding = '20px';
-    contentEl.createEl('h2', { text: '🛠️ 文件工具' });
-    contentEl.createEl('p', { text: `当前 ${this.filePaths.length} 个文件`, cls: 'de-wps-hint' });
-
-    if (!this.wpsInstalled) {
-      contentEl.createEl('p', { text: '⚠️ 未检测到 WPS Office', cls: 'de-wps-warn' });
-    }
-
-    contentEl.createEl('hr');
-    const allOffice = this.filePaths.every(p => isOfficeFile(p));
-    const allPDF = this.filePaths.every(p => isPDFFile(p));
-    const allImage = this.filePaths.every(p => isImageFile(p));
-    const oneFile = this.filePaths.length === 1;
-
-    // === 文档转换 ===
-    contentEl.createEl('h3', { text: '📄 文档转换' });
-    if (allOffice) {
-      this.addBtn('📄 → PDF 转换', `转 PDF`, () => { batchConvertToPDF(this.filePaths); this.close(); });
-      if (oneFile) {
-        this.addBtn('📄 → TXT', '转为纯文本', () => { convertFormat(this.filePaths[0], 'txt'); this.close(); });
-      }
-    }
-    if (allPDF) {
-      this.addBtn('📎 合并 PDF', `合并 ${this.filePaths.length} 个 PDF`, () => { mergePDFs(this.filePaths); this.close(); });
-      if (oneFile) {
-        this.addBtn('✂️ 拆分 PDF', '按页拆分', () => { splitPDF(this.filePaths[0]); this.close(); });
-      }
-    }
-    if (allOffice && oneFile) {
-      this.addBtn('🔄 DOCX ↔ PDF 互转', '格式互转', () => {
-        new FormatConvertModal(this.app, this.filePaths[0]).open();
-        this.close();
-      });
-    }
-
-    // === 图片操作 ===
-    if (allImage) {
-      contentEl.createEl('hr');
-      contentEl.createEl('h3', { text: '🖼️ 图片操作' });
-      if (oneFile) {
-        this.addBtn('👁️ 预览图片', '在新标签页打开预览', () => {
-          this.view.previewFile(this.filePaths[0]);
-          this.close();
-        });
-      }
-      this.addBtn('🔄 批量旋转', '右键旋转（90°/180°）', () => {
-        new Notice('批量旋转功能需要第三方工具支持');
-      });
-    }
-
-    // === 压缩操作 ===
-    contentEl.createEl('hr');
-    contentEl.createEl('h3', { text: '🗜️ 压缩操作' });
-    this.addBtn('📦 压缩为 ZIP', '使用 Windows 原生压缩', () => {
-      this.view.compressToZip(this.filePaths);
-      this.close();
-    });
-    if (this.sevenZInstalled) {
-      this.addBtn('📦 压缩为 7z', '使用 7-Zip（更高压缩率）', () => {
-        this.view.compressTo7z(this.filePaths);
-        this.close();
-      });
-      this.addBtn('📦 压缩为 RAR', '使用 7-Zip 创建 RAR', () => {
-        this.view.compressToRar(this.filePaths);
-        this.close();
-      });
+        Get-ChildItem -Path $tempDir | Compress-Archive -DestinationPath $dest -Force;
+      } finally { Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue }
     } else {
-      this.addBtn('📥 安装 7-Zip', '获取更高压缩率支持', () => {
-        exec('start https://7-zip.org/');
-        new Notice('正在打开 7-Zip 官网');
-      });
+      Compress-Archive -Path $sources -DestinationPath $dest -Force;
     }
+    Write-Output 'ok';
+  `, { timeout: 10 * 60 * 1000 }).then(out => {
+    if (out.trim() !== 'ok') throw new Error('PowerShell 压缩失败');
+  });
+}
 
-    if (allPDF || allOffice) {
-      contentEl.createEl('hr');
-      contentEl.createEl('h3', { text: '🖨️ 批量操作' });
-      this.addBtn('🖨️ 批量打印', `打印 ${this.filePaths.length} 个文件`, () => { batchPrint(this.filePaths); this.close(); });
-    }
+/* ---------- 文件类型图标（macOS 风格：白色纸张 + 彩色扩展名角标） ---------- */
+const ICON_COLORS = {
+  pdf: ['#FF3B30', 'PDF'], word: ['#2F6FDE', 'DOC'], excel: ['#34A853', 'XLS'], ppt: ['#FF9500', 'PPT'],
+  image: ['#AF52DE', 'IMG'], audio: ['#FF2D55', 'AUD'], video: ['#5856D6', 'VID'],
+  archive: ['#B8860B', 'ZIP'], code: ['#30B0C7', 'CODE'], exe: ['#48484A', 'EXE'],
+  text: ['#636366', 'TXT'], file: ['#AEAEB2', ''],
+};
+function iconCategory(name) {
+  const ext = extOf(name);
+  if (EXT.pdf.has(ext)) return 'pdf';
+  if (['.doc', '.docx'].includes(ext)) return 'word';
+  if (['.xls', '.xlsx'].includes(ext)) return 'excel';
+  if (['.ppt', '.pptx'].includes(ext)) return 'ppt';
+  if (EXT.image.has(ext)) return 'image';
+  if (EXT.audio.has(ext)) return 'audio';
+  if (EXT.video.has(ext)) return 'video';
+  if (EXT.archive.has(ext)) return 'archive';
+  if (EXT.code.has(ext)) return 'code';
+  if (EXT.exe.has(ext)) return 'exe';
+  if (ext === '.md') return 'md';
+  if (EXT.text.has(ext)) return 'text';
+  return 'file';
+}
 
-    contentEl.createEl('hr');
-    new Setting(contentEl)
-      .addButton(btn => btn.setButtonText('关闭').onClick(() => this.close()));
-  }
+const FOLDER_SVG = '<svg class="de-ficon" viewBox="0 0 24 24" aria-hidden="true">'
+  + '<path d="M2 6.2A2.2 2.2 0 0 1 4.2 4h4.3c.6 0 1.2.25 1.6.7l1.1 1.3h8.6A2.2 2.2 0 0 1 22 8.2v9.6a2.2 2.2 0 0 1-2.2 2.2H4.2A2.2 2.2 0 0 1 2 17.8z" fill="#1B7FD6"/>'
+  + '<path d="M2 9.4c0-.9.7-1.6 1.6-1.6h16.8c.9 0 1.6.7 1.6 1.6v8.4a2.2 2.2 0 0 1-2.2 2.2H4.2A2.2 2.2 0 0 1 2 17.8z" fill="#4DB8FF"/>'
+  + '</svg>';
 
-  addBtn(label, desc, cb) {
-    new Setting(this.contentEl).setName(label).setDesc(desc)
-      .addButton(btn => btn.setButtonText('执行').onClick(cb));
-  }
+function pageSvg(color, glyph) {
+  const badge = glyph
+    ? `<rect x="3.5" y="13" width="17" height="8.2" rx="2.2" fill="${color}"/>`
+      + `<text x="12" y="19.3" text-anchor="middle" font-size="${glyph.length > 3 ? 5 : 5.8}" font-weight="700" `
+      + 'font-family="-apple-system,\'Segoe UI\',sans-serif" fill="#fff">' + glyph + '</text>'
+    : '';
+  return '<svg class="de-ficon" viewBox="0 0 24 24" aria-hidden="true">'
+    + '<path d="M6.4 2h7.3L19.5 7.8V20a2 2 0 0 1-2 2H6.4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z" fill="var(--de-icon-page,#fff)" stroke="rgba(128,128,128,.38)" stroke-width=".9"/>'
+    + '<path d="M13.6 2.2v5.6h5.6" fill="none" stroke="rgba(128,128,128,.38)" stroke-width=".9"/>'
+    + badge + '</svg>';
+}
+
+/** 文件/文件夹图标（SVG 字符串） */
+function fileIconSvg(name, isDir) {
+  if (isDir) return FOLDER_SVG;
+  const cat = iconCategory(name);
+  if (cat === 'md') return pageSvg('#636366', 'MD');
+  const [color, glyph] = ICON_COLORS[cat] || ICON_COLORS.file;
+  return pageSvg(color, glyph);
 }
 
 /* ===================================================================
-   格式互转弹窗
+   ③ 弹窗
    =================================================================== */
-class FormatConvertModal extends Modal {
-  constructor(app, filePath) {
-    super(app);
-    this.filePath = filePath;
-  }
-  onOpen() {
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.createEl('h2', { text: '🔄 格式互转' });
-    contentEl.createEl('p', { text: `源文件: ${basename(this.filePath)}` });
-    const ext = extname(this.filePath).toLowerCase();
-    const targets = ext === '.pdf' ? ['docx', 'txt', 'png'] : ['pdf', 'docx', 'txt'];
-    for (const t of targets) {
-      new Setting(contentEl)
-        .setName(`转为 .${t}`)
-        .addButton(btn => btn.setButtonText('转换').onClick(() => {
-          convertFormat(this.filePath, t);
-          this.close();
-        }));
-    }
-    new Setting(contentEl).addButton(btn => btn.setButtonText('关闭').onClick(() => this.close()));
-  }
-}
+const modalShell = (contentEl, title, subtitle) => {
+  contentEl.empty();
+  contentEl.addClass('de-modal');
+  contentEl.createEl('h2', { text: title, cls: 'de-modal-title' });
+  if (subtitle) contentEl.createEl('p', { text: subtitle, cls: 'de-modal-sub' });
+  return contentEl;
+};
 
-/* ===================================================================
-   批量重命名弹窗
-   =================================================================== */
-class BatchRenameModal extends Modal {
-  constructor(app, filePaths, currentDir, onComplete) {
-    super(app);
-    this.filePaths = filePaths;
-    this.currentDir = currentDir;
-    this.onComplete = onComplete;
-    this.pattern = '';
-    this.replacement = '';
-    this.useRegex = false;
-    this.previewResults = [];
-  }
-
-  onOpen() {
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.style.padding = '20px';
-    contentEl.createEl('h2', { text: '✏️ 批量重命名' });
-    contentEl.createEl('p', { text: `已选 ${this.filePaths.length} 个文件`, cls: 'de-wps-hint' });
-
-    // 查找/替换模式
-    new Setting(contentEl)
-      .setName('查找')
-      .addText(tc => tc.setPlaceholder('输入查找文本或正则')
-        .onChange(v => { this.pattern = v; this.updatePreview(); })
-        .inputEl.style.width = '100%');
-
-    new Setting(contentEl)
-      .setName('替换为')
-      .addText(tc => tc.setPlaceholder('替换文本（支持 $1, $2 等）')
-        .onChange(v => { this.replacement = v; this.updatePreview(); })
-        .inputEl.style.width = '100%');
-
-    new Setting(contentEl)
-      .setName('使用正则表达式')
-      .addToggle(tc => tc.setValue(this.useRegex)
-        .onChange(v => { this.useRegex = v; this.updatePreview(); }));
-
-    // 预设规则
-    contentEl.createEl('h3', { text: '预设规则' });
-    const presets = [
-      { label: '序号前缀 (01_名称)', fn: () => this.applyPreset('index') },
-      { label: '去除空格', fn: () => { this.pattern = '\\s+'; this.replacement = '_'; this.useRegex = true; this.updatePreview(); }},
-      { label: '转小写', fn: () => {
-        this.previewResults = this.filePaths.map(fp => {
-          const dir = dirname(fp);
-          const oldName = basename(fp);
-          const newName = oldName.toLowerCase();
-          return { oldPath: fp, newPath: join(dir, newName), name: oldName, newName };
-        });
-        this.renderPreview();
-      }},
-      { label: '替换日期 (YYYYMMDD)', fn: () => { const d = new Date(); this.pattern = '^'; this.replacement = `${d.getFullYear()}${String(d.getMonth()+1).padStart(2,'0')}${String(d.getDate()).padStart(2,'0')}_`; this.useRegex = false; this.updatePreview(); }},
-    ];
-    const presetRow = contentEl.createDiv({ cls: 'de-preset-row' });
-    presetRow.style.display = 'flex';
-    presetRow.style.flexWrap = 'wrap';
-    presetRow.style.gap = '6px';
-    presetRow.style.marginBottom = '12px';
-    for (const p of presets) {
-      const btn = presetRow.createEl('button', { text: p.label });
-      btn.style.cssText = 'padding:4px 10px;border:1px solid var(--background-modifier-border);border-radius:4px;cursor:pointer;font-size:12px;';
-      btn.onclick = p.fn;
-    }
-
-    // 预览
-    this.previewEl = contentEl.createDiv({ cls: 'de-preview' });
-    this.previewEl.style.maxHeight = '300px';
-    this.previewEl.style.overflowY = 'auto';
-    this.previewEl.style.marginBottom = '12px';
-    this.previewEl.style.fontSize = '13px';
-    this.updatePreview();
-
-    // 执行按钮
-    new Setting(contentEl)
-      .addButton(btn => btn.setButtonText('✅ 执行重命名').setCta()
-        .onClick(() => this.executeRename()))
-      .addButton(btn => btn.setButtonText('取消').onClick(() => this.close()));
-  }
-
-  applyPreset(type) {
-    if (type === 'index') {
-      const digits = String(this.filePaths.length).length;
-      this.filePaths.sort((a, b) => a.localeCompare(b));
-      this.previewResults = this.filePaths.map((fp, i) => {
-        const dir = dirname(fp);
-        const ext = extname(fp);
-        const idx = String(i + 1).padStart(digits, '0');
-        const newName = `${idx}_${basename(fp)}`;
-        return { oldPath: fp, newPath: join(dir, newName), name: basename(fp), newName };
-      });
-      this.renderPreview();
-      return;
-    }
-    this.updatePreview();
-  }
-
-  updatePreview() {
-    if (!this.pattern) {
-      this.previewResults = this.filePaths.map(fp => ({
-        oldPath: fp, newPath: fp, name: basename(fp), newName: basename(fp)
-      }));
-      this.renderPreview();
-      return;
-    }
-    this.previewResults = this.filePaths.map(fp => {
-      const dir = dirname(fp);
-      const oldName = basename(fp);
-      let newName;
-      try {
-        if (this.useRegex) {
-          const regex = new RegExp(this.pattern, 'g');
-          newName = oldName.replace(regex, this.replacement);
-        } else {
-          newName = oldName.split(this.pattern).join(this.replacement);
-        }
-      } catch (e) {
-        newName = oldName + ' [正则错误]';
-      }
-      return { oldPath: fp, newPath: join(dir, newName), name: oldName, newName };
-    });
-    this.renderPreview();
-  }
-
-  renderPreview() {
-    this.previewEl.empty();
-    if (this.previewResults.length === 0) return;
-    const table = this.previewEl.createEl('table');
-    table.style.width = '100%';
-    table.style.borderCollapse = 'collapse';
-    const thead = table.createEl('thead');
-    const hrow = thead.createEl('tr');
-    hrow.createEl('th', { text: '原名称' }).style.cssText = 'text-align:left;padding:4px 8px;border-bottom:1px solid var(--background-modifier-border);';
-    hrow.createEl('th', { text: '新名称' }).style.cssText = 'text-align:left;padding:4px 8px;border-bottom:1px solid var(--background-modifier-border);';
-    const tbody = table.createEl('tbody');
-    for (const r of this.previewResults) {
-      const changed = r.name !== r.newName && r.newName && !r.newName.includes('[正则错误]');
-      const row = tbody.createEl('tr');
-      row.createEl('td', { text: r.name }).style.cssText = 'padding:2px 8px;';
-      const td2 = row.createEl('td', { text: r.newName || '(空)' });
-      td2.style.cssText = `padding:2px 8px;${changed ? 'color:var(--text-accent);font-weight:bold;' : ''}`;
-    }
-  }
-
-  executeRename() {
-    let success = 0, fail = 0;
-    for (const r of this.previewResults) {
-      if (r.name === r.newName || !r.newName || r.newName.includes('[正则错误]')) continue;
-      try {
-        if (existsSync(r.newPath)) { fail++; continue; }
-        renameSync(r.oldPath, r.newPath);
-        success++;
-      } catch (e) { fail++; }
-    }
-    new Notice(`✅ 重命名完成: ${success} 成功, ${fail} 失败`);
-    if (this.onComplete) this.onComplete();
-    this.close();
-  }
-}
-
-/* ===================================================================
-   重命名弹窗（替代 prompt()，Electron 中 prompt 被阻断）
-   =================================================================== */
-class RenameModal extends Modal {
-  constructor(app, oldName, oldPath, currentDir, onComplete) {
-    super(app);
-    this.oldName = oldName;
-    this.oldPath = oldPath;
-    this.onComplete = onComplete;
-    this._done = false;
-  }
-
-  onOpen() {
-    const { contentEl } = this;
-    contentEl.empty();
-    contentEl.style.padding = '20px';
-    contentEl.createEl('h2', { text: '✏️ 重命名' });
-
-    // 纯 DOM，不用 Obsidian Setting（Setting 有内部 Enter 拦截器会先触发 close）
-    const row = contentEl.createDiv({ cls: 'setting-item' });
-    const info = row.createDiv({ cls: 'setting-item-info' });
-    info.createDiv({ cls: 'setting-item-name', text: '新名称' });
-    const ctrl = row.createDiv({ cls: 'setting-item-control' });
-    const inputEl = ctrl.createEl('input', { type: 'text', cls: 'de-rename-input' });
-    inputEl.value = this.oldName;
-    inputEl.style.cssText = 'width:100%;padding:6px 8px;border:1px solid var(--background-modifier-border);border-radius:4px;';
-
-    // 单击选中主文件名（不含扩展名）
-    const ext = extname(this.oldName);
-    const stem = this.oldName.slice(0, -ext.length);
-    // Enter 确认 / Escape 取消
-    inputEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') { e.preventDefault(); this.doRename(inputEl.value); }
-      if (e.key === 'Escape') { e.preventDefault(); this.close(); }
-    });
-    // 自动聚焦（用 requestAnimationFrame 等 Modal 完全渲染完成）
-    requestAnimationFrame(() => {
-      requestAnimationFrame(() => { inputEl.focus(); });
-    });
-
-    // 按钮行
-    const btnRow = contentEl.createDiv({ cls: 'setting-item' });
-    const btnCtrl = btnRow.createDiv({ cls: 'setting-item-control' });
-    btnCtrl.style.justifyContent = 'flex-start';
-    const confirmBtn = btnCtrl.createEl('button', { text: '✅ 确认', cls: 'mod-cta' });
-    confirmBtn.style.marginRight = '8px';
-    confirmBtn.addEventListener('click', () => this.doRename(inputEl.value));
-    btnCtrl.createEl('button', { text: '取消' }).addEventListener('click', () => this.close());
-  }
-
-  doRename(newName) {
-    if (this._done) return;
-    const trimmed = (newName || '').trim();
-    if (!trimmed || trimmed === this.oldName) {
-      new Notice('⚠️ 名称未变化或无效');
-      return;
-    }
-    // Windows 非法字符 + 路径分隔符（后者会让文件名被 join 当成子目录，把文件搬出当前目录）
-    if (/[\\/:*?"<>|]/.test(trimmed) || trimmed === '.' || trimmed === '..') {
-      new Notice('⚠️ 名称含非法字符（\\ / : * ? " < > |）');
-      return;
-    }
-    const newPath = join(dirname(this.oldPath), trimmed);
-    // ⚠️ renameSync 在 Windows 上会静默覆盖同名文件，必须先查重（批量重命名早有此保护，单独重命名之前漏了）
-    if (existsSync(newPath)) {
-      new Notice(`⚠️ 已存在同名文件: ${trimmed}`);
-      return;
-    }
-    try {
-      renameSync(this.oldPath, newPath);
-      this._done = true;
-      new Notice(`✏️ 已重命名为: ${trimmed}`);
-      if (this.onComplete) this.onComplete(newPath);
-      this.close();
-    } catch (e) {
-      new Notice(`❌ 重命名失败: ${e.message}`);
-    }
-  }
-
-  onClose() {
-    this.contentEl.empty();
-  }
-}
-
-/* ===================================================================
-   外部驱动器删除确认弹窗
-   =================================================================== */
 class ConfirmDeleteModal extends Modal {
   constructor(app, message, onConfirm) {
     super(app);
@@ -997,43 +944,14 @@ class ConfirmDeleteModal extends Modal {
 
   onOpen() {
     const { contentEl } = this;
-    contentEl.empty();
-    contentEl.style.padding = '24px';
-    contentEl.style.maxWidth = '440px';
-
-    contentEl.createEl('h2', { text: '⚠️ 危险操作确认' });
-
-    // 警告说明
-    const warning = contentEl.createDiv();
-    warning.style.cssText =
-      'background:rgba(var(--color-red-rgb, 255, 59, 48), 0.1);' +
-      'border:1px solid var(--color-red, #e00);border-radius:6px;' +
-      'padding:14px 16px;margin:12px 0;line-height:1.7;font-size:14px;';
-    warning.innerHTML = this.message;
-
-    // 按钮行
-    const btnRow = contentEl.createDiv({ cls: 'setting-item' });
-    btnRow.style.cssText = 'border-top:none;padding-top:8px;';
-    const btnCtrl = btnRow.createDiv({ cls: 'setting-item-control' });
-    btnCtrl.style.cssText = 'justify-content:flex-end;gap:10px;';
-
-    const cancelBtn = btnCtrl.createEl('button', { text: '取消' });
-    cancelBtn.style.cssText = 'padding:6px 18px;cursor:pointer;';
+    modalShell(contentEl, '确认删除');
+    contentEl.createDiv({ cls: 'de-danger-box' }).innerHTML = this.message;
+    const row = contentEl.createDiv({ cls: 'de-modal-actions' });
+    const cancelBtn = row.createEl('button', { text: '取消' });
     cancelBtn.addEventListener('click', () => this.close());
-
-    const confirmBtn = btnCtrl.createEl('button', { text: '🗑️ 确认永久删除' });
-    confirmBtn.style.cssText =
-      'padding:6px 18px;cursor:pointer;' +
-      'background:var(--color-red, #e00);color:#fff;border:none;border-radius:4px;';
+    const confirmBtn = row.createEl('button', { text: '永久删除', cls: 'mod-warning de-btn-danger' });
     confirmBtn.addEventListener('click', () => this.doDelete());
-
-    // Escape 关闭
-    contentEl.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape') { e.preventDefault(); this.close(); }
-    });
-
-    // 默认聚焦取消按钮
-    setTimeout(() => cancelBtn.focus(), 100);
+    setTimeout(() => cancelBtn.focus(), 50);
   }
 
   doDelete() {
@@ -1045,7 +963,7 @@ class ConfirmDeleteModal extends Modal {
 
   onClose() {
     this.contentEl.empty();
-    // 用 Esc / 点遮罩关闭时也要回调，否则调用方的 await 永久挂起（旧实现的内存与流程泄漏）
+    // 用 Esc / 点遮罩关闭时也要回调，否则调用方的 await 永久挂起
     if (!this._done) {
       this._done = true;
       if (this.onConfirm) this.onConfirm(false);
@@ -1053,9 +971,6 @@ class ConfirmDeleteModal extends Modal {
   }
 }
 
-/* ===================================================================
-   文件预览弹窗/侧边视图
-   =================================================================== */
 class FilePreviewModal extends Modal {
   constructor(app, filePath) {
     super(app);
@@ -1064,149 +979,338 @@ class FilePreviewModal extends Modal {
 
   onOpen() {
     const { contentEl } = this;
-    contentEl.empty();
-    contentEl.style.padding = '20px';
     const name = basename(this.filePath);
-    contentEl.createEl('h2', { text: `👁️ ${name}` });
-
-    const ext = extname(this.filePath).toLowerCase();
-    const contentArea = contentEl.createDiv();
-    contentArea.style.cssText = 'max-height:70vh;overflow:auto;';
+    modalShell(contentEl, name, fileKind(name, false));
+    const contentArea = contentEl.createDiv({ cls: 'de-preview-body' });
+    const ext = extOf(name);
 
     try {
       if (isImageFile(name)) {
-        // 图片预览（大图不同步整读：readFileSync + base64 膨胀 1.33 倍会冻结/打爆渲染进程）
+        // 先用 file:// 直接让 Chromium 解码（不进 JS 内存）；个别格式/环境下读不到再退回 base64，再不行显示图标
         const st = statSync(this.filePath);
-        if (st.size > 20 * 1024 * 1024) throw new Error(`图片过大（${formatSize(st.size)}），请用系统查看器打开`);
-        const data = readFileSync(this.filePath);
-        const base64 = data.toString('base64');
-        const mimeTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-          '.gif': 'image/gif', '.bmp': 'image/bmp', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
-        const img = contentArea.createEl('img');
-        img.src = `data:${mimeTypes[ext] || 'image/png'};base64,${base64}`;
-        img.style.maxWidth = '100%';
-        img.style.maxHeight = '65vh';
-        img.style.objectFit = 'contain';
+        const img = contentArea.createEl('img', { cls: 'de-modal-img', attr: { src: fileUrl(this.filePath), alt: name } });
+        img.addEventListener('error', () => {
+          if (st.size > 20 * 1024 * 1024 || img.dataset.retried) { img.replaceWith(createFragment(fileIconSvg(name, false))); return; }
+          img.dataset.retried = '1';
+          const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+            '.bmp': 'image/bmp', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
+          try { img.src = `data:${mime[ext] || 'image/png'};base64,${readFileSync(this.filePath).toString('base64')}`; }
+          catch (_) { img.replaceWith(createFragment(fileIconSvg(name, false))); }
+        });
       } else if (ext === '.pdf') {
-        // PDF 预览 — 使用 iframe。路径要按 URL 分段编码（文件名含空格 / # / ? 时未编码会指向错误路径）
-        const segs = this.filePath.replace(/\\/g, '/').split('/');
-        const pdfUrl = 'file:///' + segs.map((s, i) => (i === 0 && /^[A-Za-z]:$/.test(s)) ? s : encodeURIComponent(s)).join('/');
-        contentArea.createEl('iframe', { attr: { src: pdfUrl } })
-          .style.cssText = 'width:100%;height:70vh;border:none;';
+        contentArea.createEl('iframe', { attr: { src: fileUrl(this.filePath) }, cls: 'de-modal-frame' });
       } else if (isTextFile(name)) {
-        // 文本文件预览（只读开头 300KB，避免大 log/csv 整文件进内存）
         const text = readTextHead(this.filePath);
-        const pre = contentArea.createEl('pre');
-        pre.textContent = text.slice(0, 50000); // 限制50K字符
-        pre.style.cssText = 'white-space:pre-wrap;word-break:break-all;font-size:12px;max-height:65vh;overflow:auto;background:var(--background-primary-alt);padding:12px;border-radius:4px;';
-        if (text.length > 50000) {
-          contentArea.createEl('p', { text: '⚠️ 文件过大，仅显示前 50,000 字符', cls: 'de-wps-warn' });
-        }
+        const pre = contentArea.createEl('pre', { cls: 'de-modal-text', text: text.slice(0, 50000) });
+        if (text.length > 50000) contentArea.createEl('p', { text: '文件较大，仅显示前 50,000 个字符', cls: 'de-modal-sub' });
+        void pre;
       } else {
-        contentArea.createEl('p', { text: `⚠️ 不支持预览此文件类型 (${ext})\n请在系统中打开查看。` });
+        const s = statSync(this.filePath);
+        contentArea.createDiv({ cls: 'de-modal-facts' })
+          .createDiv({ cls: 'de-fact', text: `${formatSize(s.size)} · ${formatDate(s.mtime)}` });
+        contentArea.createEl('p', { text: '此类型不支持预览，可在系统中打开查看。', cls: 'de-modal-sub' });
       }
     } catch (e) {
-      contentArea.createEl('p', { text: `❌ 预览失败: ${e.message}`, cls: 'de-err' });
+      contentArea.createEl('p', { text: `预览失败：${e.message}`, cls: 'de-err' });
     }
 
-    new Setting(contentEl)
-      .addButton(btn => btn.setButtonText('关闭').onClick(() => this.close()));
+    const row = contentEl.createDiv({ cls: 'de-modal-actions' });
+    row.createEl('button', { text: '在系统中打开' }).addEventListener('click', () => { openWithSystem(this.filePath); this.close(); });
+    row.createEl('button', { text: '关闭', cls: 'mod-cta' }).addEventListener('click', () => this.close());
   }
+
+  onClose() { this.contentEl.empty(); }
 }
 
-/* ===================================================================
-   粘贴选择弹窗（多点剪贴板）
-   =================================================================== */
-class PasteSelectModal extends Modal {
-  constructor(app, currentDir, view) {
+class BatchRenameModal extends Modal {
+  constructor(app, filePaths, onComplete) {
     super(app);
-    this.currentDir = currentDir;
+    this.filePaths = filePaths;
+    this.onComplete = onComplete;
+    this.pattern = '';
+    this.replacement = '';
+    this.useRegex = false;
+    this.previewResults = [];
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    modalShell(contentEl, '批量重命名', `已选 ${this.filePaths.length} 个文件`);
+
+    new Setting(contentEl)
+      .setName('查找')
+      .addText(tc => tc.setPlaceholder('要替换的文本或正则').onChange(v => { this.pattern = v; this.updatePreview(); }));
+    new Setting(contentEl)
+      .setName('替换为')
+      .addText(tc => tc.setPlaceholder('替换文本（支持 $1、$2）').onChange(v => { this.replacement = v; this.updatePreview(); }));
+    new Setting(contentEl)
+      .setName('使用正则表达式')
+      .addToggle(tc => tc.setValue(this.useRegex).onChange(v => { this.useRegex = v; this.updatePreview(); }));
+
+    const presets = [
+      { label: '序号前缀', fn: () => this.applyPreset('index') },
+      { label: '去除空格', fn: () => { this.pattern = '\\s+'; this.replacement = '_'; this.useRegex = true; this.updatePreview(); } },
+      { label: '转小写', fn: () => { this.pattern = ''; this.previewResults = this.mapNames(n => n.toLowerCase()); this.renderPreview(); } },
+      { label: '日期前缀', fn: () => {
+        const d = new Date();
+        const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}_`;
+        this.pattern = '^'; this.replacement = stamp; this.useRegex = false; this.updatePreview();
+      } },
+    ];
+    const presetRow = contentEl.createDiv({ cls: 'de-preset-row' });
+    for (const p of presets) presetRow.createEl('button', { text: p.label }).onclick = p.fn;
+
+    this.previewEl = contentEl.createDiv({ cls: 'de-rename-preview' });
+    this.updatePreview();
+
+    const row = contentEl.createDiv({ cls: 'de-modal-actions' });
+    row.createEl('button', { text: '取消' }).addEventListener('click', () => this.close());
+    row.createEl('button', { text: '执行重命名', cls: 'mod-cta' }).addEventListener('click', () => this.executeRename());
+  }
+
+  mapNames(fn) {
+    return this.filePaths.map(fp => {
+      const oldName = basename(fp);
+      const newName = fn(oldName);
+      return { oldPath: fp, newPath: join(dirname(fp), newName), name: oldName, newName };
+    });
+  }
+
+  applyPreset(type) {
+    if (type === 'index') {
+      const sorted = [...this.filePaths].sort((a, b) => a.localeCompare(b, 'zh-CN'));
+      const digits = String(sorted.length).length;
+      this.previewResults = sorted.map((fp, i) => {
+        const oldName = basename(fp);
+        const newName = `${String(i + 1).padStart(digits, '0')}_${oldName}`;
+        return { oldPath: fp, newPath: join(dirname(fp), newName), name: oldName, newName };
+      });
+      this.renderPreview();
+    }
+  }
+
+  updatePreview() {
+    if (!this.pattern) {
+      this.previewResults = this.mapNames(n => n);
+    } else {
+      this.previewResults = this.mapNames(oldName => {
+        try {
+          return this.useRegex
+            ? oldName.replace(new RegExp(this.pattern, 'g'), this.replacement)
+            : oldName.split(this.pattern).join(this.replacement);
+        } catch (_) {
+          return oldName + '  [正则错误]';
+        }
+      });
+    }
+    this.renderPreview();
+  }
+
+  renderPreview() {
+    this.previewEl.empty();
+    const table = this.previewEl.createEl('table', { cls: 'de-rename-table' });
+    const hrow = table.createEl('thead').createEl('tr');
+    hrow.createEl('th', { text: '原名称' });
+    hrow.createEl('th', { text: '新名称' });
+    const tbody = table.createEl('tbody');
+    for (const r of this.previewResults) {
+      const changed = r.name !== r.newName && r.newName && !r.newName.includes('[正则错误]');
+      const row = tbody.createEl('tr');
+      row.createEl('td', { text: r.name });
+      row.createEl('td', { text: r.newName || '(空)', cls: changed ? 'de-changed' : '' });
+    }
+  }
+
+  executeRename() {
+    let success = 0;
+    const failed = [];
+    const invalid = (n) => !n || n.includes('[正则错误]') || /[\\/:*?"<>|]/.test(n) || n === '.' || n === '..';
+    for (const r of this.previewResults) {
+      if (r.name === r.newName) continue;
+      try {
+        // 仅大小写不同的改名不算撞名（existsSync 在 Windows 上不区分大小写）
+        const collides = existsSync(r.newPath) && !samePath(r.oldPath, r.newPath);
+        if (invalid(r.newName) || collides) { failed.push(r.name); continue; }
+        renameSync(r.oldPath, r.newPath); // 已查重，不会静默覆盖
+        success++;
+      } catch (_) { failed.push(r.name); }
+    }
+    new Notice(failed.length ? `重命名完成：${success} 成功，${failed.length} 失败（重名或含非法字符）` : `已重命名 ${success} 个文件`);
+    if (this.onComplete) this.onComplete();
+    this.close();
+  }
+
+  onClose() { this.contentEl.empty(); }
+}
+
+/** 剪贴板历史（多点粘贴） */
+class PasteSelectModal extends Modal {
+  constructor(app, view) {
+    super(app);
     this.view = view;
   }
 
   onOpen() {
     const { contentEl } = this;
-    contentEl.empty();
-    contentEl.style.padding = '20px';
-    contentEl.createEl('h2', { text: '📋 选择要粘贴的内容' });
+    modalShell(contentEl, '剪贴板历史', '选择要粘贴的内容');
+    const items = this.view.clipboardItems;
 
-    if (fileClipboard.items.length === 0) {
-      contentEl.createEl('p', { text: '剪贴板为空' });
-      new Setting(contentEl).addButton(btn => btn.setButtonText('关闭').onClick(() => this.close()));
-      return;
+    if (items.length === 0) {
+      contentEl.createEl('p', { text: '剪贴板为空', cls: 'de-modal-sub' });
     }
+    const list = contentEl.createDiv({ cls: 'de-clip-list' });
+    items.forEach((item, i) => {
+      const row = list.createDiv({ cls: 'de-clip-row' });
+      const info = row.createDiv({ cls: 'de-clip-info' });
+      const names = item.sources.slice(0, 3).map(p => basename(p)).join('、');
+      info.createDiv({ cls: 'de-clip-title', text: `${item.action === 'cut' ? '剪切' : '复制'} · ${new Date(item.timestamp).toLocaleTimeString()}` });
+      info.createDiv({ cls: 'de-clip-desc', text: names + (item.sources.length > 3 ? ` 等 ${item.sources.length} 项` : '') });
+      const btns = row.createDiv({ cls: 'de-clip-btns' });
+      btns.createEl('button', { text: '粘贴', cls: 'mod-cta' }).addEventListener('click', async () => {
+        this.close();
+        await this.view.pasteClipboardItem(item);
+      });
+      const del = btns.createEl('button', { text: '删除' });
+      del.addEventListener('click', () => { this.view.removeClipboardItem(item); this.onOpen(); });
+    });
 
-    for (let i = 0; i < fileClipboard.items.length; i++) {
-      const item = fileClipboard.items[i];
-      const time = new Date(item.timestamp).toLocaleTimeString();
-      const actionLabel = item.action === 'cut' ? '✂️ 剪切' : '📋 复制';
-      const names = item.sources.slice(0, 3).map(p => basename(p)).join(', ');
-      const more = item.sources.length > 3 ? `…等${item.sources.length}项` : '';
-
-      new Setting(contentEl)
-        .setName(`${actionLabel} ${time}`)
-        .setDesc(`${names}${more}`)
-        .addButton(btn => btn.setButtonText('📝 粘贴').onClick(() => {
-          this.pasteItem(item);
-          this.close();
-        }))
-        .addButton(btn => btn.setButtonText('🗑️ 删除').onClick(() => {
-          fileClipboard.remove(i);
-          this.onOpen();
-        }));
-    }
-
-    new Setting(contentEl)
-      .addButton(btn => btn.setButtonText('清空剪贴板').onClick(() => {
-        fileClipboard.clear();
-        this.onOpen();
-      }))
-      .addButton(btn => btn.setButtonText('关闭').onClick(() => this.close()));
+    const row = contentEl.createDiv({ cls: 'de-modal-actions' });
+    if (items.length) row.createEl('button', { text: '清空' }).addEventListener('click', () => { this.view.clearClipboard(); this.onOpen(); });
+    row.createEl('button', { text: '关闭' }).addEventListener('click', () => this.close());
   }
 
-  async pasteItem(item) {
-    let copied = 0;
-    let errors = 0;
-    for (const src of item.sources) {
-      try {
-        // 防自嵌套：目标在源内部时，复制完再删源会把副本一起删掉
-        if (isPathInside(this.currentDir, src)) {
-          errors++;
-          new Notice(`⚠️ 不能把「${basename(src)}」粘贴到它自己的子目录`);
-          continue;
-        }
-        const dest = safeDestPath(src, this.currentDir);
-        const isDir = statSync(src).isDirectory();
-        if (isDir) await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest));
-        else await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); });
-        if (item.action === 'cut') {
-          try {
-            if (isDir) {
-              const left = removeDirRecursive(src);
-              if (left > 0) throw new Error(`源目录还有 ${left} 项未能删除（可能被占用或只读）`);
-            } else unlinkSync(src);
-          } catch (delErr) {
-            throw new Error(`已复制到目标，但源未删除：${delErr.message}`);
-          }
-        }
-        copied++;
-      } catch (e) {
-        errors++;
-        new Notice(`❌ 操作失败: ${basename(src)} - ${e.message}`);
+  onClose() { this.contentEl.empty(); }
+}
+
+/** 文件工具（WPS / 压缩 / 打印） */
+class WPSToolModal extends Modal {
+  constructor(app, view, filePaths) {
+    super(app);
+    this.view = view;
+    this.filePaths = filePaths;
+    this.wpsInstalled = getWpsInstalled(); // undefined = 探测中（异步补齐后重绘）
+    this.sevenZInstalled = is7zInstalled();
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    modalShell(contentEl, '文件工具', `当前 ${this.filePaths.length} 个文件`);
+    if (this.wpsInstalled === undefined) {
+      // WPS 的 COM 冷启动可能要几秒：异步探测，完成后重绘，不卡住界面
+      contentEl.createEl('p', { text: '正在检测 WPS Office…', cls: 'de-modal-sub' });
+      probeWpsAsync().then(ok => { this.wpsInstalled = ok; if (this.contentEl.isConnected) this.onOpen(); });
+    } else if (!this.wpsInstalled) {
+      contentEl.createEl('p', { text: '未检测到 WPS Office，Office 相关功能不可用', cls: 'de-warn' });
+    }
+
+    const allOffice = this.filePaths.every(isOfficeFile);
+    const allPDF = this.filePaths.every(isPDFFile);
+    const allImage = this.filePaths.every(isImageFile);
+    const one = this.filePaths.length === 1;
+    const com = one ? officeComOf(extOf(this.filePaths[0])) : null;
+
+    if (allOffice || allPDF) {
+      contentEl.createEl('h3', { text: '文档转换' });
+      if (allOffice) {
+        this.addBtn('转换为 PDF', '批量另存为 PDF', () => { batchConvertToPDF(this.filePaths); this.close(); });
+        if (one && com && SAVE_AS[com].txt) this.addBtn('转换为 TXT', '另存为纯文本', () => { convertFormat(this.filePaths[0], 'txt'); this.close(); });
+        if (one && com && SAVE_AS[com].csv) this.addBtn('转换为 CSV', '另存为逗号分隔文本', () => { convertFormat(this.filePaths[0], 'csv'); this.close(); });
+      }
+      if (allPDF) {
+        this.addBtn('合并 PDF', `合并 ${this.filePaths.length} 个 PDF`, () => { mergePDFs(this.filePaths); this.close(); });
+        if (one) this.addBtn('转为 Word', 'PDF 转 DOCX', () => { convertPdfToWord(this.filePaths[0]); this.close(); });
+      }
+      if (allOffice && one) {
+        this.addBtn('格式互转', '选择目标格式', () => { new FormatConvertModal(this.app, this.filePaths[0]).open(); this.close(); });
       }
     }
-    // 只有全部成功才从剪贴板移除剪切条目，防止批量失败时丢失源文件
-    if (item.action === 'cut' && errors === 0) {
-      fileClipboard.remove(fileClipboard.items.indexOf(item));
+
+    if (allImage && one) {
+      contentEl.createEl('h3', { text: '图片' });
+      this.addBtn('预览图片', '在弹窗中查看原图', () => { this.view.previewFile(this.filePaths[0]); this.close(); });
     }
-    new Notice(`✅ 粘贴完成: ${copied} 成功${errors > 0 ? `, ${errors} 失败` : ''}`);
-    this.view.render();
+
+    contentEl.createEl('h3', { text: '压缩' });
+    this.addBtn('压缩为 ZIP', this.sevenZInstalled ? '使用 7-Zip（兼容性最好）' : '使用 Windows 原生压缩', () => { this.view.compress(this.filePaths, 'zip'); this.close(); });
+    if (this.sevenZInstalled) {
+      this.addBtn('压缩为 7z', '更高压缩率', () => { this.view.compress(this.filePaths, '7z'); this.close(); });
+      // 7-Zip 只能解压 RAR、不能创建 RAR，所以这里不再提供
+    } else {
+      this.addBtn('安装 7-Zip', '支持 7z / RAR / tar / gz 等格式', () => {
+        const sh = electron() && electron().shell;
+        if (sh) sh.openExternal('https://7-zip.org/'); else spawn('cmd', ['/c', 'start', '', 'https://7-zip.org/'], { windowsHide: true, detached: true }).unref();
+        this.close();
+      });
+    }
+
+    if (allPDF || allOffice) {
+      contentEl.createEl('h3', { text: '打印' });
+      this.addBtn('批量打印', `打印 ${this.filePaths.length} 个文件`, () => { batchPrint(this.filePaths); this.close(); });
+    }
+
+    const row = contentEl.createDiv({ cls: 'de-modal-actions' });
+    row.createEl('button', { text: '关闭' }).addEventListener('click', () => this.close());
   }
+
+  addBtn(label, desc, cb) {
+    new Setting(this.contentEl).setName(label).setDesc(desc)
+      .addButton(btn => btn.setButtonText('执行').onClick(cb));
+  }
+
+  onClose() { this.contentEl.empty(); }
+}
+
+class FormatConvertModal extends Modal {
+  constructor(app, filePath) {
+    super(app);
+    this.filePath = filePath;
+  }
+
+  onOpen() {
+    const { contentEl } = this;
+    modalShell(contentEl, '格式互转', basename(this.filePath));
+    // 目标格式按应用能力列出（Word/Excel/PowerPoint 支持的另存格式不同）
+    const com = officeComOf(extOf(this.filePath));
+    const targets = com ? Object.keys(SAVE_AS[com]).filter(t => '.' + t !== extOf(this.filePath)) : [];
+    if (!targets.length) contentEl.createEl('p', { text: '此文件类型不支持互转', cls: 'de-modal-sub' });
+    for (const t of targets) {
+      new Setting(contentEl).setName(`转为 .${t}`)
+        .addButton(btn => btn.setButtonText('转换').onClick(() => { convertFormat(this.filePath, t); this.close(); }));
+    }
+    const row = contentEl.createDiv({ cls: 'de-modal-actions' });
+    row.createEl('button', { text: '关闭' }).addEventListener('click', () => this.close());
+  }
+
+  onClose() { this.contentEl.empty(); }
 }
 
 /* ===================================================================
-   DriveExplorerView — 文件浏览器
+   ④ 文件浏览器视图
    =================================================================== */
+
+/** 插件内多点剪贴板（跨标签页共享，最多保留 10 条） */
+const fileClipboard = {
+  items: [],
+  push(sources, action) {
+    this.items.unshift({ sources: [...sources], action, timestamp: Date.now() });
+    if (this.items.length > 10) this.items.pop();
+  },
+  remove(item) { const i = this.items.indexOf(item); if (i >= 0) this.items.splice(i, 1); },
+  clear() { this.items = []; },
+};
+
+const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' });
+const loadPinned = () => {
+  try { const a = JSON.parse(localStorage.getItem(STORAGE_KEY) || '[]'); return Array.isArray(a) ? a.filter(p => typeof p === 'string') : []; }
+  catch (_) { return []; }
+};
+const savePinned = (list) => { try { localStorage.setItem(STORAGE_KEY, JSON.stringify(list)); } catch (_) { /* 忽略 */ } };
+
+/** file:// URL（用 Node 官方转换：盘符、UNC、空格 / # / ? 都正确编码；手拼会把 \\\\server\\share 拼成畸形 URL） */
+function fileUrl(p) {
+  try { return pathToFileURL(p).href; } catch (_) { return 'file:///' + String(p).replace(/\\/g, '/'); }
+}
+
 class DriveExplorerView extends ItemView {
   constructor(leaf) {
     super(leaf);
@@ -1215,788 +1319,1208 @@ class DriveExplorerView extends ItemView {
     this.drives = [];
     this.history = [];
     this.historyIndex = -1;
+    this.entries = [];            // 当前列表数据
+    this.loadError = null;
     this.selectedPaths = new Set();
-    this.renameTarget = null;
-    this.slideDir = null;
+    this.anchorPath = null;       // Shift 范围选择的锚点
     this.searchQuery = '';
+    this.searching = false;
+    this.viewMode = 'list';       // 'list' | 'grid'
+    this.sortKey = 'name';        // name | mtime | size | kind
+    this.sortAsc = true;
     this.showPreview = false;
     this.previewFilePath = null;
-    this.thumbnails = new Map(); // path -> base64 thumbnail cache
+    this.sidebarOpen = true;
+    this.pinned = loadPinned();
+    this.thumbnails = new Map();  // 路径+mtime → 缩略图 data URI
+    this._thumbBudget = 0;
+    this._thumbQueue = [];
+    this._thumbActive = 0;
+    this._dirPaths = new Set();
+    this._dragSourcePaths = null;
+    this._listenersBound = false;
+    this._lastPasteAt = 0;
     // 框选（rubber band）状态
     this._banding = false;
     this._bandStartY = 0;
     this._bandContainer = null;
-    this._bandSelection = null;     // Set<string> 框选过程中临时选中的路径
-    this._bandBaseSelection = null; // Set<string> 框选开始前的选择快照
-    this._bandOnMove = null;        // document mousemove 监听引用（用于清理）
-    this._bandOnUp = null;          // document mouseup 监听引用（用于清理）
-    this._suppressClick = false;    // 阻止框选后触发的空白区 click
+    this._bandSelection = null;
+    this._bandBaseSelection = null;
+    this._bandOnMove = null;
+    this._bandOnUp = null;
+    this._bandRect = null;
+    this._suppressClickUntil = 0;
+    try {
+      const v = localStorage.getItem('drive-opener:view');
+      if (v === 'grid' || v === 'list') this.viewMode = v;
+      const s = JSON.parse(localStorage.getItem('drive-opener:sort') || 'null');
+      if (s && ['name', 'mtime', 'size', 'kind'].includes(s.key)) { this.sortKey = s.key; this.sortAsc = !!s.asc; }
+    } catch (_) { /* 忽略 */ }
   }
 
   getViewType() { return VIEW_TYPE; }
+  getIcon() { return 'folder'; }
 
   getDisplayText() {
-    if (this.showingDriveSelector) return '盘符选择';
-    if (/^[A-Za-z]:\\$/.test(this.currentPath)) {
-      return this.currentPath.charAt(0).toUpperCase() + '盘';
-    }
-    return basename(this.currentPath) || this.currentPath;
+    if (this.showingDriveSelector) return '此电脑';
+    if (/^[A-Za-z]:\\?$/.test(this.currentPath || '')) return (this.currentPath[0] || '').toUpperCase() + ' 盘';
+    return basename(this.currentPath || '') || this.currentPath || '文件浏览器';
   }
 
+  get clipboardItems() { return fileClipboard.items; }
+  removeClipboardItem(item) { fileClipboard.remove(item); }
+  clearClipboard() { fileClipboard.clear(); }
+
   updateTabTitle() {
-    if (this.leaf && this.leaf.tabHeaderInnerTitleEl) {
-      this.leaf.tabHeaderInnerTitleEl.textContent = this.getDisplayText();
-    }
+    if (this.leaf && this.leaf.tabHeaderInnerTitleEl) this.leaf.tabHeaderInnerTitleEl.textContent = this.getDisplayText();
   }
 
   getSelectedPaths() { return [...this.selectedPaths]; }
 
+  /* =============================================================== */
+  /*  生命周期                                                       */
+  /* =============================================================== */
+  /** 视图所在的 document（拖到弹出窗口时是另一个 document） */
+  get doc() { return this.containerEl.ownerDocument || document; }
+
   async onOpen() {
-    // Obsidian 在「标签页被拖到别的分栏/新窗口」时会再次调用 onOpen；
-    // 旧实现每次都无条件注册一遍监听 → 一次 Delete/F2/拖放触发两次（拖放落盘两份文件）
-    if (this._listenersBound) { this.drives = getAvailableDrives(); this.render(); return; }
-    this._listenersBound = true;
+    this.containerEl.addClass('drive-explorer-view');
     this.containerEl.setAttribute('tabindex', '0');
-    this.containerEl.style.outline = 'none';
-    this.containerEl.addEventListener('click', (e) => {
-      if (e.target.tagName !== 'INPUT' && e.target.tagName !== 'TEXTAREA') {
-        this.containerEl.focus();
-      }
-    });
-    // 空白处右键：显示新建菜单（注册在容器上，确保覆盖整个视图区域）
-    this.containerEl.addEventListener('contextmenu', (e) => {
-      if (!e.target.closest('.de-item')) {
-        e.preventDefault();
-        this.showNewMenu(e);
-      }
-    });
-    this.registerMouseButtons();
-    this.registerKeyboardShortcuts();
-    // 外部文件拖放（资源管理器 / 微信 / QQ 等）→ 复制进当前目录
-    this.registerExternalDropZone();
-    // 框选：空白处 mousedown 启动
-    this.containerEl.addEventListener('mousedown', (e) => this._bandMouseDown(e));
-    // 用 Obsidian Scope 注册 F2（比 DOM keydown 优先级更高，能拦截 Obsidian 内置命令）
-    if (this.scope) {
-      this.scope.register([], 'F2', (evt) => {
-        if (this.selectedPaths.size > 0) {
-          evt.preventDefault();
-          const targetPath = [...this.selectedPaths][0];
-          this.renameItem({ name: basename(targetPath), path: targetPath });
-          return false; // 告诉 Obsidian：已处理，停止传播
-        }
-      });
+    if (!this.rootEl || !this.rootEl.isConnected) {
+      if (this.rootEl) (this.contentEl || this.containerEl).empty();
+      this.buildSkeleton();
     }
-    this.drives = getAvailableDrives();
+    // Obsidian 在「标签页被拖到别的分栏/新窗口」时会再次调用 onOpen；
+    // 监听器只注册一次，否则一次 Delete/F2/拖放会触发两次（拖放落盘两份文件）
+    if (this._listenersBound) { this.refreshDrives(); return; }
+    this._listenersBound = true;
+
+    // 视图自己的快捷键作用域：ItemView.scope 默认是 null，必须自己建。
+    // 没有它，Obsidian 的全局热键（Ctrl+Shift+N = 新建笔记、F2 = 重命名当前笔记、Alt+←/→ = 切换标签页）
+    // 会在 window 捕获阶段先执行并吃掉事件，DOM 层的监听器根本收不到
+    if (!this.scope && Scope) this.scope = new Scope(this.app.scope);
+    this.registerScopeKeys();
+    this.bindEvents();
+
+    // 视图被激活 / 窗口重新获得焦点时把键盘焦点交还给列表，Ctrl+C / Ctrl+V 才能直接生效
+    this.registerEvent(this.app.workspace.on('active-leaf-change', (leaf) => {
+      if (leaf === this.leaf) this.focusList();
+    }));
+    const win = this.doc.defaultView || window;
+    this.registerDomEvent(win, 'focus', () => { if (this.app.workspace.activeLeaf === this.leaf) this.focusList(); });
+
     this.render();
-    this.containerEl.focus();
+    this.refreshDrives();
+    this.focusList();
+  }
+
+  /**
+   * 与 Obsidian 内置热键冲突的组合键必须注册在视图 scope 上（优先级高于全局热键）。
+   * 回调返回 false = 已处理，Obsidian 不再执行内置命令；evt.__de 标记让 DOM 层监听器不重复处理。
+   */
+  registerScopeKeys() {
+    const sc = this.scope;
+    if (!sc) return;
+    const ready = (evt) => {
+      evt.__de = true;
+      if (this.showingDriveSelector) return false;
+      if (this.isTyping(this.doc.activeElement)) return false;            // 输入框里打字时不接管
+      if (this.doc.querySelector('.modal-container, .menu')) return false; // 弹窗/菜单开着时不接管
+      return true;
+    };
+    sc.register([], 'F2', (evt) => {
+      if (!ready(evt)) return false;
+      const sel = this.getSelectedPaths();
+      if (sel.length) this.renameItem(sel[0]);
+      return false;
+    });
+    sc.register([], 'Delete', (evt) => {
+      if (!ready(evt)) return false;
+      if (this.selectedPaths.size) this.deleteToRecycle();
+      return false;
+    });
+    sc.register(['Ctrl', 'Shift'], 'N', (evt) => {
+      if (!ready(evt)) return false;
+      this.createNewItem('folder');
+      return false;
+    });
+    sc.register(['Alt'], 'ArrowLeft', (evt) => { if (!ready(evt)) return false; this.goBack(); return false; });
+    sc.register(['Alt'], 'ArrowRight', (evt) => { if (!ready(evt)) return false; this.goForward(); return false; });
   }
 
   onClose() {
-    // 框选过程中关闭视图时，挂在 document 上的 mousemove/mouseup 必须摘掉，否则闭包+监听一直留在全局
-    try { this._bandCancel(); } catch (_) {}
+    try { this._bandCancel(); } catch (_) { /* 忽略 */ }
     this.containerEl.classList.remove('de-drop-active');
+    this._listenersBound = false; // 关闭后 Obsidian 会卸载 registerDomEvent/registerEvent，再打开时要重新注册
   }
 
-  registerMouseButtons() {
-    this.containerEl.addEventListener('mouseup', (e) => {
+  focusList() {
+    const ae = this.doc.activeElement;
+    if (ae && this.isTyping(ae)) return;                                // 任何输入框里都在打字，不抢焦点
+    if (this.doc.querySelector('.modal-container, .menu')) return;      // 弹窗/菜单开着，不抢焦点
+    this.containerEl.focus({ preventScroll: true });
+  }
+
+  async refreshDrives() {
+    this.drives = await getAvailableDrives();
+    this.renderSidebar();
+    if (this.showingDriveSelector) this.renderMain();
+    this.renderStatus();
+  }
+
+  /* =============================================================== */
+  /*  骨架（只构建一次；之后只重绘各区域，保留滚动位置与输入焦点）        */
+  /* =============================================================== */
+  buildSkeleton() {
+    const root = (this.contentEl || this.containerEl).createDiv({ cls: 'de-root' });
+    this.rootEl = root;
+    this.toolbarEl = root.createDiv({ cls: 'de-toolbar' });
+    this.bodyEl = root.createDiv({ cls: 'de-body' });
+    this.sidebarEl = this.bodyEl.createDiv({ cls: 'de-sidebar' });
+    this.mainEl = this.bodyEl.createDiv({ cls: 'de-main' });
+    this.statusEl = root.createDiv({ cls: 'de-status' });
+  }
+
+  bindEvents() {
+    const zone = this.containerEl;
+
+    // 点击空白处让容器拿到键盘焦点（否则快捷键不生效）
+    zone.addEventListener('mousedown', (e) => {
+      if (e.target.closest('input, textarea, button')) return;
+      setTimeout(() => this.focusList(), 0);
+    });
+
+    // 键盘
+    zone.addEventListener('keydown', (e) => this.onKeyDown(e));
+    // 文档级兜底：本视图是当前活动标签页、但焦点落在视图外（如刚点过别的面板）时，
+    // Ctrl+C / Ctrl+V / Delete 等仍然生效——否则表现为「按了没反应」
+    this.registerDomEvent(this.doc, 'keydown', (e) => {
+      if (e.defaultPrevented || this.app.workspace.activeLeaf !== this.leaf) return;
+      const ae = this.doc.activeElement;
+      // 只接管「焦点在视图外且不在任何输入框/弹窗/菜单里」的情况：
+      // 有弹窗或右键菜单开着时绝不能触发文件操作（否则在弹窗里按 Delete 会删掉选中的文件）
+      if (ae && ae !== this.doc.body) return;
+      if (this.doc.querySelector('.modal-container, .menu')) return;
+      this.onKeyDown(e);
+    });
+    // 原生 paste 事件兜底：中文输入法激活时 keydown 的 e.key 可能是 'Process'，
+    // 而 paste 事件照常触发；两者用时间戳去重，保证 Ctrl+V 只粘贴一次
+    zone.addEventListener('paste', (e) => {
+      if (this.isTyping(e.target)) return;
+      e.preventDefault();
+      this.smartPaste();
+    });
+
+    // 空白处右键 = 新建菜单（注册在容器上，覆盖整个视图区域）
+    zone.addEventListener('contextmenu', (e) => {
+      if (e.target.closest('.de-item, .de-side-item, .de-crumb, input, button')) return;
+      e.preventDefault();
+      this.showNewMenu(e);
+    });
+
+    // 鼠标侧键前进/后退
+    zone.addEventListener('mouseup', (e) => {
       if (e.button === 3) { this.goBack(); e.preventDefault(); }
       if (e.button === 4) { this.goForward(); e.preventDefault(); }
     });
+
+    // 列表区事件委托（条目上的监听器从「每行 6 个」降到「整个列表 1 组」）
+    const main = this.mainEl;
+    main.addEventListener('click', (e) => this.onListClick(e));
+    main.addEventListener('dblclick', (e) => this.onListDblClick(e));
+    main.addEventListener('contextmenu', (e) => this.onListContextMenu(e));
+    main.addEventListener('dragstart', (e) => this.onDragStart(e));
+    main.addEventListener('dragend', () => {
+      this._dragSourcePaths = null;
+      this.rootEl.classList.remove('de-drop-active');
+      this._dropHoverEl = null;
+      // 拖到插件外或被取消时也要清掉半透明/高亮，否则源行会一直灰到下次重绘
+      for (const el of this.rootEl.querySelectorAll('.de-dragging, .de-drag-over')) el.classList.remove('de-dragging', 'de-drag-over');
+    });
+    main.addEventListener('mousedown', (e) => this._bandMouseDown(e));
+
+    // 外部文件拖放（资源管理器 / 微信 / QQ 等）+ 内部拖到面包屑/侧边栏
+    this.bindDropZone(zone);
   }
 
-  /* =============================================================== */
-  /*  外部文件拖放（资源管理器 / 微信 / QQ 等）                          */
-  /* =============================================================== */
-
-  /**
-   * 把整个视图注册为外部文件拖放区。
-   *
-   * 旧实现只给「.de-list 空白区」和「文件夹行」挂了 drop 监听，于是：
-   *   - 落在文件行上 → dragover 没 preventDefault，Chromium 判定「不允许放置」（🚫 光标），
-   *     连 drop 事件都不会触发（这是拖拽静默失效最常见的原因）
-   *   - 落在列表底部空白（.de-list 高度只等于内容高度，撑不满容器）、
-   *     导航栏、预览面板 → 同样收不到 drop
-   * 现在统一在 containerEl 上兜底：落点是文件夹行 → 放进该文件夹，其余区域 → 放进当前目录。
-   */
-  registerExternalDropZone() {
-    const zone = this.containerEl;
-
-    // 是否是「本插件该处理」的拖拽：内部拖拽，或带 Files 的外部文件拖拽
-    const isCandidate = (e) => {
-      const dt = e.dataTransfer;
-      if (!dt) return false;
-      if (this._dragSourcePaths && this._dragSourcePaths.size) return true;
-      const types = Array.from(dt.types || []);
-      return types.includes('Files');
-    };
-    const isExternal = () => !this._dragSourcePaths || this._dragSourcePaths.size === 0;
-
-    zone.addEventListener('dragenter', (e) => {
-      if (!isCandidate(e)) return;
-      e.preventDefault();
-      zone.classList.add('de-drop-active');
-    });
-
-    zone.addEventListener('dragover', (e) => {
-      if (!isCandidate(e)) return;
-      // ⚠️ 关键：dragover 必须 preventDefault，否则永远不会触发 drop（无任何报错）
-      e.preventDefault();
-      e.stopPropagation();
-      if (isExternal()) e.dataTransfer.dropEffect = 'copy'; // 外部拖入 = 复制语义
-    });
-
-    zone.addEventListener('dragleave', (e) => {
-      if (!zone.contains(e.relatedTarget)) zone.classList.remove('de-drop-active');
-    });
-
-    zone.addEventListener('drop', (e) => {
-      if (e.defaultPrevented) return; // 已被文件行 / .de-list 的处理函数接管
-      if (!isCandidate(e)) return;
-      e.preventDefault();
-      e.stopPropagation(); // 阻止 Obsidian 全局的「拖入文件进库」处理，避免重复落盘
-      zone.classList.remove('de-drop-active');
-      const targetDir = this.resolveDropDir(e);
-      if (!targetDir) return;
-      const isCopy = isExternal() || e.ctrlKey || e.metaKey;
-      this.dropFilesInto(targetDir, isCopy, this.getExternalDropPaths(e));
-    });
-  }
-
-  /** 拖放落点 → 目标目录（文件夹行 = 该文件夹，其余 = 当前目录） */
-  resolveDropDir(e) {
-    const item = e.target && e.target.closest ? e.target.closest('.de-item') : null;
-    if (item && item.dataset.path && this._dirPaths && this._dirPaths.has(item.dataset.path)) {
-      return item.dataset.path;
-    }
-    return this.currentPath || null;
-  }
-
-  registerKeyboardShortcuts() {
-    this.containerEl.addEventListener('keydown', (e) => {
-      if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); this.goBack(); return; }
-      if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); this.goForward(); return; }
-      // ⚠️ 在输入框（搜索框/重命名框）里打字时，插件快捷键一律不生效：
-      //    否则选中文件后再去搜索框按 Delete 删字符，会把文件删进回收站（外部盘上=永久删除）
-      var isInput = e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable;
-      if (isInput) return;
-      if (e.key === 'F2' && this.selectedPaths.size > 0) {
-        e.preventDefault();
-        e.stopPropagation();
-        const targetPath = [...this.selectedPaths][0];
-        this.renameItem({ name: basename(targetPath), path: targetPath });
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyC' && !isInput && this.selectedPaths.size > 0) {
-        e.preventDefault();
-        if (e.shiftKey) { this.copyFilePath({ path: [...this.selectedPaths][0] }); }
-        else { this.copyFiles({ path: [...this.selectedPaths][0] }); }
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key === 'x' && !isInput && this.selectedPaths.size > 0) {
-        e.preventDefault(); this.cutFiles({ path: [...this.selectedPaths][0] }); return;
-      }
-      // Ctrl+Shift+V：强制从 Windows 系统剪贴板粘贴（忽略插件内部剪贴板）
-      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.code === 'KeyV') {
-        if (isInput) return;
-        e.preventDefault(); e.stopPropagation();
-        this.pasteFromOsClipboard();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key === 'v') {
-        if (isInput) return;
-        e.preventDefault();
-        if (fileClipboard.items.length === 1) { this.pasteFiles(); }
-        else if (fileClipboard.items.length > 1) { this.showPasteMenu(); }
-        else { this.pasteFromOsClipboard(); } // 内部剪贴板为空 → 读系统剪贴板
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key === 'f') {
-        e.preventDefault();
-        const searchInput = this.containerEl.querySelector('.de-search-input');
-        if (searchInput) searchInput.focus();
-        return;
-      }
-      if (e.key === 'F5') {
-        e.preventDefault(); this.render(); return;
-      }
-      if ((e.key === 'Delete' || e.key === 'Del') && this.selectedPaths.size > 0) {
-        e.preventDefault();
-        this.deleteToRecycle({ path: [...this.selectedPaths][0] });
-        return;
-      }
-      if (e.key === 'Escape' && this._banding) {
-        e.preventDefault();
-        this._bandCancel();
-        this.render();
-        return;
-      }
-    });
+  isTyping(el) {
+    return !!el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.isContentEditable);
   }
 
   /* =============================================================== */
   /*  渲染                                                           */
   /* =============================================================== */
   render() {
-    this.saveScrollPos();
-    const { containerEl } = this;
-    containerEl.classList.remove('de-drop-active'); // 清掉可能残留的拖入高亮
-    containerEl.empty();
-    // 盘符选择器给容器加的 padding/class 在进入目录视图时必须撤掉，否则布局永久偏移
-    if (!this.showingDriveSelector) {
-      containerEl.removeClass('de-drive-selector');
-      containerEl.style.padding = '';
-    }
-    if (this.showingDriveSelector) { this.renderDriveSelector(containerEl); return; }
-    this.renderExplorer(containerEl);
-    this.restoreScrollPos();
-  }
-
-  /** 保存并恢复滚动位置 */
-  saveScrollPos() {
-    const el = this.containerEl.querySelector('.de-list-container') || this.containerEl.querySelector('.de-list');
-    if (el) this._savedScrollTop = el.scrollTop;
-  }
-
-  restoreScrollPos() {
-    if (this._savedScrollTop !== undefined) {
-      requestAnimationFrame(() => {
-        const el = this.containerEl.querySelector('.de-list-container') || this.containerEl.querySelector('.de-list');
-        if (el) el.scrollTop = this._savedScrollTop || 0;
-        this._savedScrollTop = undefined;
-      });
-    }
-  }
-
-  /** 盘符选择界面 */
-  renderDriveSelector(container) {
-    container.addClass('de-drive-selector');
-    container.style.padding = '20px';
-
-    container.createEl('h2', { text: '💾 选择盘符' });
-    container.createEl('p', { text: '选择要浏览的磁盘或输入路径', cls: 'de-wps-hint' });
-
-    // 自定义路径输入
-    const inputRow = container.createDiv({ cls: 'de-path-input-row' });
-    inputRow.style.display = 'flex';
-    inputRow.style.gap = '8px';
-    inputRow.style.marginBottom = '16px';
-    const pathInput = inputRow.createEl('input', { cls: 'de-search-input', attr: { type: 'text', placeholder: '输入路径（如 D:\\ 或 \\\\server\\share）' } });
-    pathInput.style.flex = '1';
-    pathInput.style.padding = '8px';
-    pathInput.style.borderRadius = '4px';
-    pathInput.style.border = '1px solid var(--background-modifier-border)';
-    const goBtn = inputRow.createEl('button', { text: '打开' });
-    goBtn.style.cssText = 'padding:8px 16px;border-radius:4px;border:1px solid var(--background-modifier-border);cursor:pointer;';
-    goBtn.onclick = () => {
-      const input = pathInput.value.trim();
-      if (input) this.openPath(input);
-    };
-    pathInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') goBtn.click();
-    });
-
-    // 盘符网格
-    const grid = container.createDiv({ cls: 'de-drive-grid' });
-    grid.style.display = 'grid';
-    grid.style.gridTemplateColumns = 'repeat(auto-fill, minmax(200px, 1fr))';
-    grid.style.gap = '10px';
-
-    for (const drive of this.drives) {
-      const card = grid.createDiv({ cls: 'de-drive-card' });
-      card.style.cssText = 'padding:16px;border:1px solid var(--background-modifier-border);border-radius:8px;cursor:pointer;transition:all 0.15s;';
-      card.onmouseenter = () => { card.style.borderColor = 'var(--text-accent)'; card.style.background = 'var(--background-modifier-hover)'; };
-      card.onmouseleave = () => { card.style.borderColor = 'var(--background-modifier-border)'; card.style.background = 'transparent'; };
-      card.onclick = () => this.openPath(drive.path);
-
-      const icon = ['本地磁盘', '本地固定磁盘'].includes(drive.type) ? '💽' :
-                   drive.type.includes('可移动') ? '💾' :
-                   drive.type.includes('网络') ? '🌐' :
-                   drive.type.includes('光盘') ? '💿' : '📁';
-      card.createEl('div', { text: icon }).style.fontSize = '32px';
-      card.createEl('div', { text: drive.path, cls: 'de-drive-letter' }).style.cssText = 'font-size:18px;font-weight:bold;margin:4px 0;';
-      const label = drive.label || drive.type || '';
-      card.createEl('div', { text: label, cls: 'de-drive-label' }).style.cssText = 'font-size:13px;color:var(--text-muted);';
-    }
-
-    // 刷新盘符按钮
-    const refreshRow = container.createDiv();
-    refreshRow.style.marginTop = '16px';
-    const refreshBtn = refreshRow.createEl('button', { text: '🔄 刷新盘符' });
-    refreshBtn.style.cssText = 'padding:6px 14px;border:1px solid var(--background-modifier-border);border-radius:4px;cursor:pointer;';
-    refreshBtn.onclick = () => {
-      this.drives = getAvailableDrives();
-      this.render();
-      new Notice('✅ 已刷新盘符列表');
-    };
-
+    this.renderToolbar();
+    this.renderSidebar();
+    this.renderMain();
+    this.renderPreview();
+    this.renderStatus();
     this.updateTabTitle();
+    // 后台预热 PowerShell 桥：等用户按 Ctrl+C 时桥已经热了（冷启动 1.5 秒挪到打开文件夹的时候）
+    if (!this.showingDriveSelector) warmBridge();
   }
 
-  renderExplorer(container) {
-    // ---- 导航栏 ----
-    const header = container.createDiv({ cls: 'de-header' });
-    const navRow = header.createDiv({ cls: 'de-nav-row' });
+  iconBtn(parent, icon, title, onClick, { cls = '' } = {}) {
+    const btn = parent.createEl('button', { cls: `de-icon-btn ${cls}`.trim(), attr: { 'aria-label': title, title } });
+    setIcon(btn, icon);
+    btn.addEventListener('click', (e) => { e.stopPropagation(); onClick(e); });
+    return btn;
+  }
 
-    const backBtn = navRow.createEl('button', { cls: 'de-nav-btn', text: '◀' });
-    backBtn.title = '后退';
-    backBtn.disabled = this.historyIndex <= 0;
-    backBtn.addEventListener('click', () => this.goBack());
+  renderToolbar() {
+    const bar = this.toolbarEl;
+    bar.empty();
 
-    const fwdBtn = navRow.createEl('button', { cls: 'de-nav-btn', text: '▶' });
-    fwdBtn.title = '前进';
-    fwdBtn.disabled = this.historyIndex >= this.history.length - 1;
-    fwdBtn.addEventListener('click', () => this.goForward());
+    // 侧边栏开关 + 导航
+    const nav = bar.createDiv({ cls: 'de-seg' });
+    this.iconBtn(nav, 'panel-left', this.sidebarOpen ? '隐藏边栏' : '显示边栏', () => { this.sidebarOpen = !this.sidebarOpen; this.render(); });
+    nav.createDiv({ cls: 'de-seg-div' });
+    const back = this.iconBtn(nav, 'chevron-left', '后退 (Alt+←)', () => this.goBack());
+    back.disabled = this.historyIndex <= 0;
+    const fwd = this.iconBtn(nav, 'chevron-right', '前进 (Alt+→)', () => this.goForward());
+    fwd.disabled = this.historyIndex >= this.history.length - 1;
+    const up = this.iconBtn(nav, 'arrow-up', '上一级 (Backspace)', () => this.goUp());
+    up.disabled = this.showingDriveSelector || !this.currentPath;
 
-    const upBtn = navRow.createEl('button', { cls: 'de-nav-btn', text: '⬆' });
-    upBtn.title = '上级目录';
-    upBtn.addEventListener('click', () => this.goUp());
+    // 面包屑路径（点击跳转；点空白处可直接输入路径；每一段都是拖放目标）
+    this.crumbEl = bar.createDiv({ cls: 'de-breadcrumb' });
+    this.renderBreadcrumb();
 
-    const homeBtn = navRow.createEl('button', { cls: 'de-nav-btn', text: '🏠' });
-    homeBtn.title = '盘符选择';
-    homeBtn.addEventListener('click', () => {
-      this.showingDriveSelector = true;
-      this.currentPath = null;
-      this.selectedPaths.clear();
-      this.render();
+    // 搜索
+    const search = bar.createDiv({ cls: 'de-search' + (this.searchQuery ? ' is-active' : '') });
+    const sIcon = search.createSpan({ cls: 'de-search-icon' });
+    setIcon(sIcon, 'search');
+    const input = search.createEl('input', {
+      cls: 'de-search-input',
+      attr: { type: 'text', placeholder: '搜索', spellcheck: 'false' },
     });
-
-    // 搜索框
-    const searchInput = navRow.createEl('input', { cls: 'de-search-input', attr: { type: 'text', placeholder: '🔍 搜索文件…' } });
-    searchInput.style.cssText = 'flex:1;padding:4px 8px;border:1px solid var(--background-modifier-border);border-radius:4px;font-size:12px;min-width:60px;';
-    searchInput.value = this.searchQuery;
-    // 输入防抖：搜索是同步递归遍历，逐键触发会在大目录上把 UI 冻住
-    let searchTimer = null;
-    searchInput.addEventListener('input', (e) => {
-      this.searchQuery = e.target.value;
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(() => {
-        this.renderFileList(this.containerEl.querySelector('.de-list'), true);
+    input.value = this.searchQuery;
+    const clear = this.iconBtn(search, 'x', '清除搜索', () => { this.searchQuery = ''; this.render(); this.focusList(); }, { cls: 'de-search-clear' });
+    clear.style.display = this.searchQuery ? '' : 'none';
+    let timer = null;
+    input.addEventListener('input', () => {
+      this.searchQuery = input.value;
+      clear.style.display = this.searchQuery ? '' : 'none';
+      search.toggleClass('is-active', !!this.searchQuery);
+      clearTimeout(timer);
+      // 搜索是同步递归遍历，逐键触发会在大目录上把 UI 冻住
+      timer = setTimeout(() => {
+        if (this.showingDriveSelector || !this.currentPath) return;
+        this.loadEntries();
+        this.renderRows();
+        this.renderStatus();
       }, 220);
     });
-
-    header.createDiv({ cls: 'de-path', text: this.currentPath || '' });
-
-    // 操作按钮行
-    const actionRow = header.createDiv({ cls: 'de-header-actions' });
-    actionRow.style.display = 'flex';
-    actionRow.style.gap = '6px';
-    actionRow.style.marginTop = '6px';
-    actionRow.style.flexWrap = 'wrap';
-
-    const refreshBtn = actionRow.createEl('button', { cls: 'de-nav-btn', text: '🔄 刷新' });
-    refreshBtn.addEventListener('click', () => this.render());
-
-    const previewBtn = actionRow.createEl('button', { cls: 'de-nav-btn', text: this.showPreview ? '📖 隐藏预览' : '📖 预览面板' });
-    previewBtn.addEventListener('click', () => {
-      this.showPreview = !this.showPreview;
-      this.render();
-    });
-
-    if (this.selectedPaths.size > 0) {
-      const selInfo = actionRow.createSpan({ cls: 'de-sel-info', text: `已选 ${this.selectedPaths.size} 项` });
-      selInfo.style.marginLeft = '8px';
-    }
-
-    // ---- 主区域：文件列表 + 预览面板 ----
-    const mainArea = container.createDiv({ cls: 'de-main-area' });
-    mainArea.style.display = 'flex';
-    mainArea.style.height = 'calc(100% - 120px)';
-
-    // 文件列表
-    const listContainer = mainArea.createDiv({ cls: 'de-list-container' });
-    listContainer.style.flex = this.showPreview ? '1' : '1';
-    listContainer.style.overflow = 'auto';
-    listContainer.style.position = 'relative';
-
-    const list = listContainer.createDiv({ cls: 'de-list' });
-    if (this.slideDir === 'left')  list.addClass('de-slide-left');
-    if (this.slideDir === 'right') list.addClass('de-slide-right');
-    this.slideDir = null;
-
-    list.addEventListener('click', (e) => {
-      if (this._suppressClick) { this._suppressClick = false; return; }
-      if (e.target === list || e.target === listContainer) {
-        this.selectedPaths.clear();
-        this.previewFilePath = null;
-        this.render();
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        e.preventDefault(); e.stopPropagation();
+        if (this.searchQuery) { this.searchQuery = ''; this.render(); }
+        this.focusList();
+      } else if (e.key === 'Enter') {
+        e.preventDefault(); e.stopPropagation();
+        this.focusList();
       }
     });
-    // 空白区拖放：放入当前目录
-    list.addEventListener('dragover', (e) => {
-      if (!e.target.closest('.de-item')) {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
-      }
-    });
-    list.addEventListener('drop', (e) => {
-      if (e.target.closest('.de-item')) return;
-      e.preventDefault();
-      this.dropFilesInto(this.currentPath, e.ctrlKey || e.metaKey, this.getExternalDropPaths(e));
-    });
 
-    this.renderFileList(list);
-
-    // 预览面板
-    if (this.showPreview && this.previewFilePath) {
-      const previewPanel = mainArea.createDiv({ cls: 'de-preview-panel' });
-      previewPanel.style.cssText = 'width:300px;min-width:200px;border-left:1px solid var(--background-modifier-border);padding:8px;overflow:auto;';
-      this.renderPreviewPanel(previewPanel, this.previewFilePath);
-    }
-
-    this.updateTabTitle();
+    // 视图切换
+    const tools = bar.createDiv({ cls: 'de-seg' });
+    this.iconBtn(tools, 'list', '列表视图', () => this.setViewMode('list'), { cls: this.viewMode === 'list' ? 'is-on' : '' });
+    this.iconBtn(tools, 'layout-grid', '图标视图', () => this.setViewMode('grid'), { cls: this.viewMode === 'grid' ? 'is-on' : '' });
+    tools.createDiv({ cls: 'de-seg-div' });
+    this.iconBtn(tools, 'panel-right', this.showPreview ? '隐藏预览' : '显示预览', () => { this.showPreview = !this.showPreview; this.render(); }, { cls: this.showPreview ? 'is-on' : '' });
+    this.iconBtn(tools, 'refresh-cw', '刷新 (F5)', () => this.refresh());
   }
 
-  /** 递归搜索文件 (同步)，返回与当前目录相关的相对路径 */
+  /** 面包屑：点击跳转；双击或点空白处进入编辑，可直接粘贴路径回车打开 */
+  renderBreadcrumb() {
+    const el = this.crumbEl;
+    if (!el) return;
+    el.empty();
+    if (this.showingDriveSelector || !this.currentPath) {
+      const home = el.createEl('button', { cls: 'de-crumb is-current' });
+      setIcon(home, 'monitor');
+      home.createSpan({ text: '此电脑' });
+      return;
+    }
+    const path = this.currentPath;
+    const crumbs = [];
+    const unc = path.match(/^\\\\([^\\]+)\\([^\\]+)/);
+    if (unc) {
+      crumbs.push({ label: `${unc[1]}\\${unc[2]}`, path: `\\\\${unc[1]}\\${unc[2]}` });
+      path.slice(unc[0].length).split(/[\\/]+/).filter(Boolean)
+        .forEach(seg => crumbs.push({ label: seg, path: join(crumbs[crumbs.length - 1].path, seg) }));
+    } else {
+      const segs = path.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
+      let acc = '';
+      segs.forEach((seg, i) => {
+        acc = i === 0 ? (/^[A-Za-z]:$/.test(seg) ? seg + '\\' : seg) : join(acc, seg);
+        crumbs.push({ label: seg, path: acc });
+      });
+    }
+    crumbs.forEach((c, i) => {
+      if (i > 0) {
+        const sep = el.createSpan({ cls: 'de-crumb-sep' });
+        setIcon(sep, 'chevron-right');
+      }
+      const btn = el.createEl('button', { cls: 'de-crumb' + (i === crumbs.length - 1 ? ' is-current' : ''), attr: { title: c.path, 'data-path': c.path } });
+      if (i === 0) { const ic = btn.createSpan({ cls: 'de-crumb-icon' }); setIcon(ic, /^[A-Za-z]:/.test(c.path) ? 'hard-drive' : 'server'); }
+      btn.createSpan({ text: c.label });
+      btn.addEventListener('click', (e) => { e.stopPropagation(); if (c.path !== this.currentPath) this.navigateTo(c.path); });
+    });
+    el.ondblclick = (e) => { if (!e.target.closest('.de-crumb')) this.editPath(); };
+  }
+
+  /** 面包屑 → 可编辑路径框（Enter 打开，Esc 取消） */
+  editPath() {
+    const el = this.crumbEl;
+    if (!el || this.showingDriveSelector) return;
+    el.empty();
+    const input = el.createEl('input', { cls: 'de-path-input', attr: { type: 'text', spellcheck: 'false' } });
+    input.value = this.currentPath || '';
+    let done = false;
+    const finish = (commit) => {
+      if (done) return;
+      done = true;
+      const v = input.value.trim();
+      if (commit && v && !samePath(v, this.currentPath)) this.openPath(v);
+      else this.renderBreadcrumb();
+      this.focusList();
+    };
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    });
+    input.addEventListener('blur', () => finish(false));
+    input.focus();
+    input.select();
+  }
+
+  renderSidebar() {
+    const sb = this.sidebarEl;
+    sb.empty();
+    sb.style.display = this.sidebarOpen ? '' : 'none';
+    if (!this.sidebarOpen) return;
+
+    sb.createDiv({ cls: 'de-side-title', text: '位置' });
+    const home = sb.createDiv({ cls: 'de-side-item' + (this.showingDriveSelector ? ' is-active' : '') });
+    setIcon(home.createSpan({ cls: 'de-side-icon' }), 'monitor');
+    home.createSpan({ cls: 'de-side-name', text: '此电脑' });
+    home.addEventListener('click', () => this.goHome());
+
+    sb.createDiv({ cls: 'de-side-title', text: '驱动器' });
+    for (const d of this.drives) {
+      const item = sb.createDiv({ cls: 'de-side-item' + (samePath(this.currentPath, d.path) && !this.showingDriveSelector ? ' is-active' : ''), attr: { 'data-path': d.path, title: d.path } });
+      setIcon(item.createSpan({ cls: 'de-side-icon' }), d.type === '网络磁盘' ? 'server' : d.type === '光盘' ? 'disc' : 'hard-drive');
+      const col = item.createDiv({ cls: 'de-side-col' });
+      col.createDiv({ cls: 'de-side-name', text: d.label ? `${d.label} (${d.path[0]})` : `${d.type} (${d.path[0]})` });
+      if (d.size > 0) {
+        const used = Math.max(0, Math.min(1, 1 - d.free / d.size));
+        col.createDiv({ cls: 'de-usage' }).createDiv({ cls: 'de-usage-bar', attr: { style: `width:${(used * 100).toFixed(1)}%` } });
+        col.createDiv({ cls: 'de-side-sub', text: `可用 ${formatSize(d.free)}` });
+      }
+      item.addEventListener('click', () => this.openPath(d.path));
+      this.bindDropTarget(item, d.path);
+    }
+
+    if (this.pinned.length) {
+      sb.createDiv({ cls: 'de-side-title', text: '个人收藏' });
+      for (const p of this.pinned) {
+        if (!existsSync(p)) continue;
+        const item = sb.createDiv({ cls: 'de-side-item' + (samePath(this.currentPath, p) && !this.showingDriveSelector ? ' is-active' : ''), attr: { 'data-path': p, title: p } });
+        setIcon(item.createSpan({ cls: 'de-side-icon' }), 'folder');
+        item.createSpan({ cls: 'de-side-name', text: basename(p) || p });
+        item.addEventListener('click', () => this.openPath(p));
+        item.addEventListener('contextmenu', (e) => {
+          e.preventDefault(); e.stopPropagation();
+          const menu = new Menu();
+          menu.addItem(i => i.setTitle('从个人收藏中移除').setIcon('pin-off').onClick(() => this.unpinFolder(p)));
+          menu.showAtMouseEvent(e);
+        });
+        this.bindDropTarget(item, p);
+      }
+    }
+  }
+
+  /** 主区域：此电脑（盘符卡片）或文件列表 */
+  renderMain() {
+    const main = this.mainEl;
+    const saved = main.querySelector('.de-list-wrap');
+    const scroll = saved ? saved.scrollTop : 0;
+    main.empty();
+    main.classList.toggle('is-home', this.showingDriveSelector);
+    if (this.showingDriveSelector) { this.renderHome(main); return; }
+
+    this.loadEntries();
+
+    const wrap = main.createDiv({ cls: 'de-list-wrap' });
+    if (this.viewMode === 'list') {
+      const head = wrap.createDiv({ cls: 'de-colhead' });
+      const cols = [
+        { key: 'name', label: '名称', cls: 'de-col-name' },
+        { key: 'mtime', label: '修改日期', cls: 'de-col-date' },
+        { key: 'size', label: '大小', cls: 'de-col-size' },
+        { key: 'kind', label: '类型', cls: 'de-col-kind' },
+      ];
+      for (const c of cols) {
+        const th = head.createDiv({ cls: `de-col ${c.cls}` + (this.sortKey === c.key ? ' is-sorted' : '') });
+        th.createSpan({ text: c.label });
+        const arrow = th.createSpan({ cls: 'de-sort-arrow' });
+        setIcon(arrow, this.sortKey === c.key ? (this.sortAsc ? 'chevron-up' : 'chevron-down') : 'chevrons-up-down');
+        th.addEventListener('click', () => this.setSort(c.key));
+      }
+    }
+    this.listEl = wrap.createDiv({ cls: 'de-list ' + (this.viewMode === 'grid' ? 'is-grid' : 'is-rows') });
+    this.renderRows();
+    wrap.scrollTop = scroll;
+  }
+
+  /** 此电脑：盘符卡片 + 路径输入 */
+  renderHome(main) {
+    const wrap = main.createDiv({ cls: 'de-home' });
+    wrap.createEl('h2', { text: '此电脑', cls: 'de-home-title' });
+
+    const row = wrap.createDiv({ cls: 'de-path-row' });
+    const input = row.createEl('input', {
+      cls: 'de-path-input',
+      attr: { type: 'text', placeholder: '输入路径，例如 D:\\ 或 \\\\server\\share', spellcheck: 'false' },
+    });
+    const go = row.createEl('button', { text: '打开', cls: 'mod-cta' });
+    const submit = () => { const v = input.value.trim(); if (v) this.openPath(v); };
+    go.addEventListener('click', submit);
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); submit(); }
+      if (e.key === 'Escape') { e.preventDefault(); input.value = ''; this.focusList(); }
+    });
+
+    const grid = wrap.createDiv({ cls: 'de-drive-grid' });
+    if (!this.drives.length) grid.createDiv({ cls: 'de-empty', text: '未检测到驱动器' });
+    for (const d of this.drives) {
+      const card = grid.createDiv({ cls: 'de-drive-card', attr: { title: d.path } });
+      const ic = card.createDiv({ cls: 'de-drive-icon' });
+      setIcon(ic, d.type === '网络磁盘' ? 'server' : d.type === '光盘' ? 'disc' : 'hard-drive');
+      const info = card.createDiv({ cls: 'de-drive-info' });
+      info.createDiv({ cls: 'de-drive-name', text: d.label || d.type });
+      info.createDiv({ cls: 'de-drive-sub', text: d.size > 0 ? `${d.path[0]}: · 可用 ${formatSize(d.free)} / 共 ${formatSize(d.size)}` : `${d.path[0]}:` });
+      if (d.size > 0) {
+        const used = Math.max(0, Math.min(1, 1 - d.free / d.size));
+        info.createDiv({ cls: 'de-usage' }).createDiv({ cls: 'de-usage-bar', attr: { style: `width:${(used * 100).toFixed(1)}%` } });
+      }
+      card.addEventListener('click', () => this.openPath(d.path));
+    }
+  }
+
+  /** 读取当前目录（或执行递归搜索）→ this.entries */
+  loadEntries() {
+    this.entries = [];
+    this.loadError = null;
+    this._dirPaths = new Set();
+    const dir = this.currentPath;
+    if (!dir) return;
+    if (!existsSync(dir)) { this.loadError = '路径不存在或已移动'; return; }
+
+    if (this.searchQuery) {
+      const results = this._recursiveSearch(dir, this.searchQuery);
+      this.entries = results.slice(0, 2000);
+      this.searchTruncated = results.length > 2000;
+    } else {
+      this.searchTruncated = false;
+      let dirents;
+      try { dirents = readdirSync(dir, { withFileTypes: true }); }
+      catch (err) { this.loadError = `无法读取此文件夹：${err.message}`; return; }
+      for (const d of dirents) {
+        if (d.name.startsWith('~$')) continue; // Office 临时文件
+        const fp = join(dir, d.name);
+        try {
+          const st = statSync(fp);
+          const isDir = st.isDirectory();
+          this.entries.push({ name: d.name, path: fp, isDir, size: isDir ? 0 : st.size, mtime: st.mtime, relPath: d.name });
+        } catch (_) { /* 无权限/已消失 → 跳过 */ }
+      }
+    }
+    this.sortEntries();
+    this._dirPaths = new Set(this.entries.filter(e => e.isDir).map(e => e.path));
+  }
+
+  sortEntries() {
+    const dir = this.sortAsc ? 1 : -1;
+    const key = this.sortKey;
+    this.entries.sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1; // 文件夹永远在前（与资源管理器一致）
+      let r = 0;
+      if (key === 'mtime') r = a.mtime - b.mtime;
+      else if (key === 'size') r = a.size - b.size;
+      else if (key === 'kind') r = collator.compare(fileKind(a.name, false), fileKind(b.name, false));
+      if (r === 0) r = collator.compare(a.name, b.name);
+      return r * dir;
+    });
+  }
+
+  /** 递归搜索（带深度与条目上限，跳过符号链接/目录联接，避免自环与卡死） */
   _recursiveSearch(rootDir, query) {
     const q = query.toLowerCase();
     const results = [];
-    const MAX_DEPTH = 12;      // 深度上限：防止目录联接自环时无限递归
-    const MAX_SCAN = 50000;    // 扫描条目上限：防止在盘符根搜索时把 UI 冻死
+    const MAX_DEPTH = 12, MAX_SCAN = 50000;
     let scanned = 0;
     const walk = (dir, depth) => {
       if (depth > MAX_DEPTH || scanned > MAX_SCAN) return;
-      let names;
-      try { names = readdirSync(dir, { encoding: 'utf8' }); } catch { return; }
-      for (const name of names) {
-        if (name === '.' || name === '..') continue;
-        if (name.startsWith('~$')) continue; // 跳过 Office 临时文件
-        if (++scanned > MAX_SCAN) return;
-        const fp = join(dir, name);
-        try {
-          const s = lstatSync(fp);
-          if (s.isSymbolicLink()) continue; // 不跟随符号链接/目录联接（避免自环）
-          const isDir = s.isDirectory();
-          // 文件名/文件夹名匹配查询
-          if (name.toLowerCase().includes(q)) {
-            const relPath = fp.slice(this.currentPath.length).replace(/^[/\\]/, '') || name;
-            results.push({ name, path: fp, isDir, size: s.size, mtime: s.mtime, relPath });
-          }
-          // 递归子目录
-          if (isDir) walk(fp, depth + 1);
-        } catch (_) {}
+      let dirents;
+      try { dirents = readdirSync(dir, { withFileTypes: true }); } catch (_) { return; }
+      for (const d of dirents) {
+        if (scanned++ > MAX_SCAN) return;
+        if (d.name.startsWith('~$') || d.isSymbolicLink()) continue;
+        const fp = join(dir, d.name);
+        const isDir = d.isDirectory();
+        if (d.name.toLowerCase().includes(q)) {
+          try {
+            const st = statSync(fp);
+            results.push({ name: d.name, path: fp, isDir, size: isDir ? 0 : st.size, mtime: st.mtime,
+              relPath: fp.slice(rootDir.length).replace(/^[/\\]/, '') || d.name });
+          } catch (_) { /* 忽略 */ }
+        }
+        if (isDir) walk(fp, depth + 1);
       }
     };
     walk(rootDir, 0);
     return results;
   }
 
-  renderFileList(container, keepSearch = false) {
-    container.empty();
-    this._dirPaths = new Set(); // 供拖放落点判断（见 resolveDropDir）
-    if (!this.currentPath || !existsSync(this.currentPath)) {
-      container.createDiv({ cls: 'de-msg de-err', text: '❌ 路径不存在' });
-      return;
-    }
-
-    let entries = [];
-
-    if (this.searchQuery) {
-      // === 搜索模式：递归搜索所有子目录 ===
-      const MAX_RESULTS = 2000;
-      const searchResults = this._recursiveSearch(this.currentPath, this.searchQuery);
-      // 按目录优先排序
-      searchResults.sort((a, b) => {
-        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-        return a.name.localeCompare(b.name, 'zh-CN');
-      });
-      entries = searchResults.slice(0, MAX_RESULTS);
-
-      if (entries.length === 0) {
-        container.createDiv({ cls: 'de-msg', text: '🔍 无匹配结果' });
-        return;
-      }
-      if (searchResults.length > MAX_RESULTS) {
-        container.createDiv({ cls: 'de-msg', text: `🔍 结果过多，仅显示前 ${MAX_RESULTS} 项` });
-      }
-    } else {
-      // === 浏览模式：仅当前目录 ===
-      let names;
-      try { names = readdirSync(this.currentPath, { encoding: 'utf8' }); }
-      catch (err) {
-        container.createDiv({ cls: 'de-msg de-err', text: `⚠️ 读取失败: ${err.message}` });
-        return;
-      }
-      for (const name of names) {
-        if (name.startsWith('~$')) continue; // 跳过 Office 临时文件
-        try {
-          const fp = join(this.currentPath, name);
-          const s = statSync(fp);
-          entries.push({ name, path: fp, isDir: s.isDirectory(), size: s.size, mtime: s.mtime, relPath: name });
-        } catch (_) {}
-      }
-      if (entries.length === 0) {
-        container.createDiv({ cls: 'de-msg', text: '📂 空文件夹' });
-        return;
-      }
-      entries.sort((a, b) => {
-        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-        return a.name.localeCompare(b.name, 'zh-CN');
-      });
-    }
-
-    this._dirPaths = new Set(entries.filter(e => e.isDir).map(e => e.path));
+  /** 渲染行（仅列表区域，不动工具栏 → 搜索框焦点与滚动位置都保留） */
+  renderRows() {
+    const list = this.listEl;
+    if (!list) return;
+    list.empty();
     this._thumbBudget = 300; // 单次渲染最多新建 300 张缩略图（命中缓存的另算）
 
-    for (const entry of entries) this.renderEntry(container, entry);
+    if (this.loadError) { list.createDiv({ cls: 'de-empty de-err', text: this.loadError }); return; }
+    if (!this.entries.length) {
+      list.createDiv({ cls: 'de-empty', text: this.searchQuery ? '没有匹配的项目' : '此文件夹为空' });
+      return;
+    }
+    if (this.searchTruncated) list.createDiv({ cls: 'de-note', text: '结果过多，仅显示前 2000 项' });
+
+    const frag = document.createDocumentFragment();
+    for (const entry of this.entries) this.renderEntry(frag, entry);
+    list.appendChild(frag);
   }
 
-  /** 生成 64×64 缩略图 data URI（按 路径+mtime 缓存，只读一次盘） */
+  renderEntry(parent, entry) {
+    const item = document.createElement('div');
+    item.className = 'de-item' + (this.selectedPaths.has(entry.path) ? ' selected' : '');
+    item.dataset.path = entry.path;
+    item.draggable = true;
+    if (entry.isDir) item.classList.add('is-dir');
+
+    const iconWrap = item.createDiv({ cls: 'de-icon-wrap' });
+    if (isImageFile(entry.name) && !entry.isDir) {
+      const img = iconWrap.createEl('img', { cls: 'de-thumb' });
+      const fallback = () => { if (img.isConnected) img.replaceWith(createFragment(fileIconSvg(entry.name, false))); };
+      // 旧实现每次 render 对每张图同步 readFileSync + base64，进图片大目录会冻死/OOM
+      if (this._thumbBudget > 0) {
+        this._thumbBudget--;
+        this.buildThumbnail(entry).then(uri => { if (!img.isConnected) return; if (uri) img.src = uri; else fallback(); }).catch(fallback);
+      } else fallback();
+    } else {
+      iconWrap.innerHTML = fileIconSvg(entry.name, entry.isDir);
+    }
+
+    const displayName = (this.searchQuery && entry.relPath !== entry.name) ? entry.relPath : entry.name;
+    item.createDiv({ cls: 'de-name', text: displayName, attr: { title: entry.path } });
+
+    if (this.viewMode === 'list') {
+      item.createDiv({ cls: 'de-col de-col-date', text: formatDate(entry.mtime) });
+      item.createDiv({ cls: 'de-col de-col-size', text: entry.isDir ? '—' : formatSize(entry.size) });
+      item.createDiv({ cls: 'de-col de-col-kind', text: fileKind(entry.name, entry.isDir) });
+    }
+    parent.appendChild(item);
+  }
+
+  /**
+   * 生成 96×96 缩略图 data URI（按 路径+mtime 缓存）。
+   * 读盘是异步的（fs.promises），且最多 6 张同时进行：
+   * 旧实现同步 readFileSync 每次渲染最多 300 张整文件，进图片大目录会冻住渲染进程、内存暴涨。
+   */
   buildThumbnail(entry) {
     const key = `${entry.path}|${entry.mtime ? entry.mtime.getTime() : entry.size}`;
     if (this.thumbnails.has(key)) return Promise.resolve(this.thumbnails.get(key));
     return new Promise((resolve) => {
-      let url = null;
-      try {
-        if (entry.size > 30 * 1024 * 1024) return resolve(null); // 超大图不生成
-        const data = readFileSync(entry.path);
-        const ext = extname(entry.name).toLowerCase();
-        const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-          '.gif': 'image/gif', '.bmp': 'image/bmp', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
-        url = URL.createObjectURL(new Blob([data], { type: mime[ext] || 'image/png' }));
-        const probe = new Image();
-        probe.onload = () => {
-          try {
-            const canvas = document.createElement('canvas');
-            canvas.width = canvas.height = 64;
-            canvas.getContext('2d').drawImage(probe, 0, 0, 64, 64);
-            const uri = canvas.toDataURL('image/png');
-            this.thumbnails.set(key, uri);
-            if (this.thumbnails.size > 400) this.thumbnails.delete(this.thumbnails.keys().next().value);
-            resolve(uri);
-          } catch (_) { resolve(null); } // canvas 被污染等 → 退回 emoji 图标
-          if (url) URL.revokeObjectURL(url);
-        };
-        probe.onerror = () => { if (url) URL.revokeObjectURL(url); resolve(null); };
-        probe.src = url;
-      } catch (_) {
-        if (url) URL.revokeObjectURL(url);
-        resolve(null);
-      }
+      this._thumbQueue.push({ entry, key, resolve });
+      this._pumpThumbs();
     });
   }
 
-  renderEntry(container, entry) {
-    const isSelected = this.selectedPaths.has(entry.path);
-    const item = container.createDiv({ cls: `de-item${isSelected ? ' selected' : ''}` });
-    item.dataset.path = entry.path;
-    item.draggable = true;
+  _pumpThumbs() {
+    while (this._thumbActive < 6 && this._thumbQueue.length) {
+      const job = this._thumbQueue.shift();
+      this._thumbActive++;
+      this._makeThumbnail(job.entry, job.key)
+        .then(job.resolve, () => job.resolve(null))
+        .then(() => { this._thumbActive--; this._pumpThumbs(); });
+    }
+  }
 
-    // 图标（支持缩略图）
-    if (isImageFile(entry.name)) {
-      const img = item.createEl('img', { cls: 'de-thumb' });
-      img.style.cssText = 'width:32px;height:32px;object-fit:cover;border-radius:3px;flex-shrink:0;';
-      const fallback = () => {
-        if (!img.isConnected) return;
-        const span = document.createElement('span');
-        span.className = 'de-icon';
-        span.textContent = '🖼️';
-        img.replaceWith(span);
-      };
-      // 每次 render 只新建有限张（命中缓存的直接返回，不计入）：
-      // 旧实现每次 render 对每张图同步 readFileSync + base64，进图片大目录或搜索框逐键触发时会冻死/OOM
-      if (this._thumbBudget > 0) {
-        this._thumbBudget--;
-        this.buildThumbnail(entry).then(uri => { if (uri && img.isConnected) img.src = uri; else if (!uri) fallback(); }).catch(fallback);
-      } else fallback();
+  async _makeThumbnail(entry, key) {
+    if (entry.size > 12 * 1024 * 1024) return null; // 超大图不生成
+    const data = await fsp.readFile(entry.path);
+    const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+      '.bmp': 'image/bmp', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
+    const url = URL.createObjectURL(new Blob([data], { type: mime[extOf(entry.name)] || 'image/png' }));
+    try {
+      const probe = await new Promise((resolve, reject) => {
+        const im = new Image();
+        im.onload = () => resolve(im);
+        im.onerror = () => reject(new Error('decode failed'));
+        im.src = url;
+      });
+      const canvas = this.doc.createElement('canvas');
+      canvas.width = canvas.height = 96;
+      const ctx = canvas.getContext('2d');
+      // 等比缩放居中（不变形）
+      const scale = Math.min(96 / probe.width, 96 / probe.height);
+      const w = probe.width * scale, h = probe.height * scale;
+      ctx.drawImage(probe, (96 - w) / 2, (96 - h) / 2, w, h);
+      const uri = canvas.toDataURL('image/png');
+      this.thumbnails.set(key, uri);
+      if (this.thumbnails.size > 400) this.thumbnails.delete(this.thumbnails.keys().next().value);
+      return uri;
+    } catch (_) {
+      return null; // 解码失败 / canvas 被污染等 → 退回图标
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  renderStatus() {
+    const el = this.statusEl;
+    if (!el) return;
+    el.empty();
+    if (this.showingDriveSelector) {
+      el.createSpan({ text: `${this.drives.length} 个驱动器` });
+      return;
+    }
+    const n = this.entries.length;
+    el.createSpan({ text: `${n} 个项目` });
+    const sel = this.selectedPaths.size;
+    if (sel) {
+      let bytes = 0;
+      for (const p of this.selectedPaths) {
+        const e = this.entries.find(x => x.path === p);
+        if (e && !e.isDir) bytes += e.size;
+      }
+      el.createSpan({ text: `已选择 ${sel} 项${bytes ? `（${formatSize(bytes)}）` : ''}` });
+    }
+    const drive = this.drives.find(d => this.currentPath && normPath(this.currentPath).startsWith(normPath(d.path)));
+    if (drive && drive.free > 0) el.createSpan({ text: `可用空间 ${formatSize(drive.free)}` });
+  }
+
+  /** 选中态就地更新（不重绘列表，滚动位置/输入焦点都不受影响） */
+  updateSelectionUI() {
+    if (this.listEl) {
+      for (const el of this.listEl.querySelectorAll('.de-item')) {
+        el.classList.toggle('selected', this.selectedPaths.has(el.dataset.path));
+      }
+    }
+    this.renderStatus();
+    this.renderPreview();
+  }
+
+  renderPreview() {
+    const old = this.mainEl.querySelector('.de-preview');
+    if (old) old.remove();
+    if (!this.showPreview || this.showingDriveSelector) return;
+    const pane = this.mainEl.createDiv({ cls: 'de-preview' });
+    const path = this.previewFilePath;
+    if (!path || !existsSync(path)) {
+      pane.createDiv({ cls: 'de-empty', text: '选择文件以查看简介' });
+      return;
+    }
+    const name = basename(path);
+    let st;
+    try { st = statSync(path); } catch (e) { pane.createDiv({ cls: 'de-empty de-err', text: e.message }); return; }
+    const isDir = st.isDirectory();
+
+    const hero = pane.createDiv({ cls: 'de-preview-hero' });
+    if (isImageFile(name) && !isDir) {
+      const img = hero.createEl('img', { cls: 'de-preview-img', attr: { src: fileUrl(path), alt: name } });
+      // file:// 在部分环境下不可读 → 退回 base64（超过 20MB 不读）
+      img.addEventListener('error', () => {
+        if (st.size > 20 * 1024 * 1024) { img.replaceWith(createFragment(fileIconSvg(name, false))); return; }
+        try {
+          const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+            '.bmp': 'image/bmp', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
+          img.src = `data:${mime[extOf(name)] || 'image/png'};base64,${readFileSync(path).toString('base64')}`;
+        } catch (_) { img.replaceWith(createFragment(fileIconSvg(name, false))); }
+      });
     } else {
-      item.createSpan({ cls: 'de-icon', text: entry.isDir ? '📁' : this.getIcon(entry.name) });
+      hero.innerHTML = fileIconSvg(name, isDir);
     }
+    pane.createDiv({ cls: 'de-preview-name', text: name });
+    pane.createDiv({ cls: 'de-preview-kind', text: fileKind(name, isDir) });
 
-    // 搜索模式下显示相对路径
-    const displayName = (this.searchQuery && entry.relPath !== entry.name) ? entry.relPath : entry.name;
-    const nameSpan = item.createSpan({ cls: 'de-name', text: displayName });
-    nameSpan.title = entry.path; // 鼠标悬停显示完整路径
+    const facts = pane.createDiv({ cls: 'de-facts' });
+    const fact = (k, v) => { if (!v) return; const r = facts.createDiv({ cls: 'de-fact' }); r.createSpan({ cls: 'de-fact-k', text: k }); r.createSpan({ cls: 'de-fact-v', text: v }); };
+    if (!isDir) fact('大小', formatSize(st.size));
+    fact('修改时间', formatDate(st.mtime));
+    fact('位置', path);
 
-    // 拖拽 — 兼容 Obsidian 编辑器和外部窗口（如聊天对话）
-    item.addEventListener('dragstart', (e) => {
-      const path = entry.path;
-      const name = entry.name;
-      // text/plain 放第一位，兼容性最广（对话框/编辑器优先读此格式）
-      e.dataTransfer.setData('text/plain', path);
-      // 标准 file:// URI（text/uri-list 规范要求每行以 CRLF 结尾）
-      const fileUri = 'file:///' + path.replace(/\\/g, '/');
-      e.dataTransfer.setData('text/uri-list', fileUri + '\r\n');
-      // HTML 超链接格式（支持富文本编辑器和浏览器）；文件名必须转义，
-      // 否则含 <...> 的文件名拖进 Word/Outlook/浏览器时会被当 HTML 解析
-      e.dataTransfer.setData('text/html',
-        `<a href="${escapeHtml(fileUri)}">${escapeHtml(name)}</a>`);
-      e.dataTransfer.effectAllowed = 'all';
-      // 自定义拖拽图像（使用文件名）
-      if (e.dataTransfer.setDragImage) {
-        const canvas = document.createElement('canvas');
-        canvas.width = 240; canvas.height = 32;
-        const ctx = canvas.getContext('2d');
-        ctx.fillStyle = 'var(--interactive-accent, #555)';
-        ctx.roundRect?.(0, 0, canvas.width, canvas.height, 4);
-        ctx.fill();
-        ctx.fillStyle = '#fff';
-        ctx.font = '13px sans-serif';
-        ctx.fillText('📄 ' + name.slice(0, 35), 12, 22);
-        e.dataTransfer.setDragImage(canvas, 0, 0);
-      }
-      // 记录拖拽的源路径（供内部文件夹拖放使用）
-      this._dragSourcePaths = this.selectedPaths.size > 0
-        ? new Set(this.selectedPaths) : new Set([entry.path]);
-      item.classList.add('de-dragging');
-    });
-    item.addEventListener('dragend', () => {
-      item.classList.remove('de-dragging');
-      this._dragSourcePaths = null;
-    });
-
-    // 文件夹拖放目标：拖文件/文件夹到文件夹上时自动移入
-    if (entry.isDir) {
-      item.addEventListener('dragover', (e) => {
-        e.preventDefault();
-        e.dataTransfer.dropEffect = 'move';
-        item.classList.add('de-drag-over');
-      });
-      item.addEventListener('dragleave', () => {
-        item.classList.remove('de-drag-over');
-      });
-      item.addEventListener('drop', (e) => {
-        e.preventDefault();
-        item.classList.remove('de-drag-over');
-        const isCopy = e.ctrlKey || e.metaKey;
-        this.dropFilesInto(entry.path, isCopy, this.getExternalDropPaths(e));
-      });
+    if (isTextFile(name) && !isDir) {
+      try {
+        pane.createEl('pre', { cls: 'de-preview-text', text: readTextHead(path, 20000).slice(0, 2000) });
+      } catch (_) { /* 忽略 */ }
     }
+  }
 
-    // 单击
-    item.addEventListener('click', (e) => {
-      if (e.ctrlKey || e.metaKey) {
-        if (this.selectedPaths.has(entry.path)) this.selectedPaths.delete(entry.path);
-        else this.selectedPaths.add(entry.path);
-      } else {
+  setViewMode(mode) {
+    if (this.viewMode === mode) return;
+    this.viewMode = mode;
+    try { localStorage.setItem('drive-opener:view', mode); } catch (_) { /* 忽略 */ }
+    this.render();
+  }
+
+  setSort(key) {
+    if (this.sortKey === key) this.sortAsc = !this.sortAsc;
+    else { this.sortKey = key; this.sortAsc = key === 'name' || key === 'kind'; }
+    try { localStorage.setItem('drive-opener:sort', JSON.stringify({ key: this.sortKey, asc: this.sortAsc })); } catch (_) { /* 忽略 */ }
+    this.sortEntries();
+    this.renderMain();
+  }
+
+  refresh() {
+    if (!this.showingDriveSelector) { this.loadEntries(); this.renderRows(); this.renderPreview(); }
+    this.renderStatus();
+    getAvailableDrives(true).then(drives => {
+      this.drives = drives;
+      this.renderSidebar();
+      if (this.showingDriveSelector) this.renderMain();
+      this.renderStatus();
+    });
+  }
+
+  /* =============================================================== */
+  /*  导航                                                           */
+  /* =============================================================== */
+  resetViewState() {
+    // 先取消框选：_bandCancel 会恢复框选开始前的选择，放到清空之后会把旧目录的路径又塞回来
+    try { this._bandCancel(); } catch (_) { /* 忽略 */ }
+    this.searchQuery = '';
+    this.selectedPaths.clear();
+    this.anchorPath = null;
+    this.previewFilePath = null;
+    this._dragSourcePaths = null; // 导航时清理拖拽状态，防引用已不存在的路径
+  }
+
+  goHome() {
+    if (this.showingDriveSelector) return;
+    this.showingDriveSelector = true;
+    this.currentPath = null;
+    this.resetViewState();
+    this.render();
+  }
+
+  /** 路径是否是一个可浏览的文件夹（不存在 / 是文件时给出明确提示） */
+  isBrowsableDir(path) {
+    if (!existsSync(path)) { new Notice(`路径不存在：${path}`); return false; }
+    try {
+      if (!statSync(path).isDirectory()) { new Notice(`这是文件，不是文件夹：${basename(path)}`); return false; }
+    } catch (e) { new Notice(`无法访问：${e.message}`); return false; }
+    return true;
+  }
+
+  openPath(path) {
+    path = String(path || '').replace(/^"(.*)"$/, '$1').trim();
+    if (!path || !this.isBrowsableDir(path)) return;
+    if (this.showingDriveSelector || !samePath(path, this.currentPath)) {
+      this.history = [path];
+      this.historyIndex = 0;
+    }
+    this.showingDriveSelector = false;
+    this.currentPath = path;
+    this.resetViewState();
+    this.render();
+  }
+
+  navigateTo(path) {
+    if (!path || samePath(path, this.currentPath) || !this.isBrowsableDir(path)) return;
+    this.history = this.history.slice(0, this.historyIndex + 1);
+    this.history.push(path);
+    this.historyIndex = this.history.length - 1;
+    this.currentPath = path;
+    this.showingDriveSelector = false;
+    this.resetViewState();
+    this.render();
+  }
+
+  goUp() {
+    if (this.showingDriveSelector || !this.currentPath) return;
+    const parent = dirname(this.currentPath);
+    if (parent && parent !== this.currentPath && existsSync(parent)) this.navigateTo(parent);
+  }
+
+  goBack() { if (this.historyIndex > 0) this.jumpHistory(this.historyIndex - 1); }
+  goForward() { if (this.historyIndex < this.history.length - 1) this.jumpHistory(this.historyIndex + 1); }
+
+  jumpHistory(index) {
+    this.historyIndex = index;
+    this.currentPath = this.history[index];
+    this.showingDriveSelector = false;
+    this.resetViewState();
+    this.render();
+  }
+
+  /* =============================================================== */
+  /*  选择                                                           */
+  /* =============================================================== */
+  entryAt(path) { return this.entries.find(e => e.path === path) || null; }
+
+  selectOnly(path) {
+    this.selectedPaths.clear();
+    if (path) this.selectedPaths.add(path);
+    this.anchorPath = path || null;
+    const e = path && this.entryAt(path);
+    this.previewFilePath = e && !e.isDir ? path : null;
+  }
+
+  selectRange(toPath) {
+    const from = this.anchorPath && this.entryAt(this.anchorPath) ? this.anchorPath : toPath;
+    const i = this.entries.findIndex(e => e.path === from);
+    const j = this.entries.findIndex(e => e.path === toPath);
+    if (i < 0 || j < 0) { this.selectOnly(toPath); return; }
+    const [a, b] = i < j ? [i, j] : [j, i];
+    this.selectedPaths.clear();
+    for (let k = a; k <= b; k++) this.selectedPaths.add(this.entries[k].path);
+  }
+
+  selectAll() {
+    this.selectedPaths = new Set(this.entries.map(e => e.path));
+  }
+
+  /** 键盘上下移动选择（extend = Shift 连选） */
+  moveSelection(delta, extend) {
+    if (!this.entries.length) return;
+    const cur = this.anchorPath && this.entryAt(this.anchorPath) ? this.anchorPath : [...this.selectedPaths].pop();
+    let idx = this.entries.findIndex(e => e.path === cur);
+    idx = idx < 0 ? 0 : Math.max(0, Math.min(this.entries.length - 1, idx + delta));
+    const path = this.entries[idx].path;
+    if (extend) this.selectRange(path);
+    else { this.selectOnly(path); this.anchorPath = path; }
+    this.updateSelectionUI();
+    const row = this.rowOf(path);
+    if (row) row.scrollIntoView({ block: 'nearest' });
+  }
+
+  rowOf(path) {
+    if (!this.listEl) return null;
+    for (const el of this.listEl.querySelectorAll('.de-item')) if (el.dataset.path === path) return el;
+    return null;
+  }
+
+
+  /* =============================================================== */
+  /*  列表事件（委托到主区域，条目本身不挂监听器）                       */
+  /* =============================================================== */
+  onListClick(e) {
+    if (this._suppressClickUntil && Date.now() < this._suppressClickUntil) { this._suppressClickUntil = 0; return; }
+    if (e.target.closest('input')) return; // 行内重命名输入框
+    const row = e.target.closest('.de-item');
+    if (!row) {
+      if (e.target.closest('.de-colhead, .de-preview, .de-home')) return;
+      if (this.selectedPaths.size) {
         this.selectedPaths.clear();
-        this.selectedPaths.add(entry.path);
-        this.previewFilePath = entry.path;
+        this.anchorPath = null;
+        this.previewFilePath = null;
+        this.updateSelectionUI();
       }
-      this.render();
-    });
+      return;
+    }
+    const path = row.dataset.path;
+    if (e.shiftKey) this.selectRange(path);
+    else if (e.ctrlKey || e.metaKey) {
+      if (this.selectedPaths.has(path)) this.selectedPaths.delete(path);
+      else this.selectedPaths.add(path);
+      this.anchorPath = path;
+    } else this.selectOnly(path);
+    this.updateSelectionUI();
+  }
 
-    // 双击
-    item.addEventListener('dblclick', () => {
-      if (entry.isDir) { this.navigateTo(entry.path); }
-      else { this.openFile(entry); }
-    });
+  onListDblClick(e) {
+    if (e.target.closest('input')) return;
+    const row = e.target.closest('.de-item');
+    const entry = row && this.entryAt(row.dataset.path);
+    if (!entry) return;
+    if (entry.isDir) this.navigateTo(entry.path);
+    else this.openFile(entry);
+  }
 
-    // 右键
-    item.addEventListener('contextmenu', (e) => {
+  onListContextMenu(e) {
+    const row = e.target.closest('.de-item');
+    if (!row) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const path = row.dataset.path;
+    if (!this.selectedPaths.has(path)) { this.selectOnly(path); this.updateSelectionUI(); }
+    const entry = this.entryAt(path);
+    if (entry) this.showContextMenu(e, entry);
+  }
+
+  onDragStart(e) {
+    const row = e.target.closest('.de-item');
+    const entry = row && this.entryAt(row.dataset.path);
+    const dt = e.dataTransfer;
+    if (!entry || !dt) return;
+    const uri = fileUrl(entry.path);
+    // text/plain 放第一位，兼容性最广（对话框/编辑器优先读此格式）
+    dt.setData('text/plain', entry.path);
+    dt.setData('text/uri-list', uri + '\r\n');
+    // 文件名必须转义：含 <...> 的名字拖进 Word/Outlook/浏览器会被当 HTML 解析
+    dt.setData('text/html', `<a href="${escapeHtml(uri)}">${escapeHtml(entry.name)}</a>`);
+    dt.effectAllowed = 'all';
+    // 拖的是已选项 → 拖全部已选；否则只拖这一项（与资源管理器一致）
+    const sources = this.selectedPaths.has(entry.path) && this.selectedPaths.size
+      ? new Set(this.selectedPaths) : new Set([entry.path]);
+    this._dragSourcePaths = sources;
+    row.classList.add('de-dragging');
+    if (sources.size > 1 && dt.setDragImage) {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 48;
+      const ctx = canvas.getContext('2d');
+      ctx.fillStyle = '#0A84FF';
+      ctx.beginPath(); ctx.arc(24, 24, 22, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.font = '600 20px -apple-system, "Segoe UI", sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(String(sources.size), 24, 25);
+      dt.setDragImage(canvas, 24, 24);
+    }
+  }
+
+  /* =============================================================== */
+  /*  拖放（内部移动 + 外部文件拖入，整视图兜底）                        */
+  /* =============================================================== */
+  bindDropTarget(el) {
+    // 只做悬停高亮；真正的 drop 由容器层统一处理（落点 → 目标目录）
+    el.addEventListener('dragover', (e) => {
+      if (!this.isDragCandidate(e)) return;
       e.preventDefault();
-      if (!this.selectedPaths.has(entry.path)) {
-        this.selectedPaths.clear();
-        this.selectedPaths.add(entry.path);
-        this.render();
-      }
-      this.showContextMenu(e, entry);
+      el.classList.add('de-drag-over');
     });
+    el.addEventListener('dragleave', () => el.classList.remove('de-drag-over'));
+  }
+
+  isDragCandidate(e) {
+    const dt = e.dataTransfer;
+    if (!dt) return false;
+    if (this._dragSourcePaths && this._dragSourcePaths.size) return true;
+    return Array.from(dt.types || []).includes('Files');
+  }
+
+  setDropHover(el) {
+    if (this._dropHoverEl === el) return;
+    if (this._dropHoverEl) this._dropHoverEl.classList.remove('de-drag-over');
+    this._dropHoverEl = el || null;
+    if (el) el.classList.add('de-drag-over');
+  }
+
+  /**
+   * 把整个视图注册为拖放区。
+   * ⚠️ dragover 必须 preventDefault，否则 Chromium 判定「不允许放置」（🚫 光标），
+   *    连 drop 事件都不会触发，且无任何报错——这是 HTML5 拖拽静默失效的头号原因。
+   */
+  bindDropZone(zone) {
+    zone.addEventListener('dragenter', (e) => {
+      if (!this.isDragCandidate(e)) return;
+      e.preventDefault();
+      this.rootEl.classList.add('de-drop-active');
+    });
+    zone.addEventListener('dragover', (e) => {
+      if (!this.isDragCandidate(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const external = !this._dragSourcePaths || this._dragSourcePaths.size === 0;
+      e.dataTransfer.dropEffect = external ? 'copy' : ((e.ctrlKey || e.metaKey) ? 'copy' : 'move');
+      const t = e.target.closest ? e.target : null;
+      this.setDropHover(t && t.closest('.de-item.is-dir, .de-crumb[data-path], .de-side-item[data-path]'));
+    });
+    zone.addEventListener('dragleave', (e) => {
+      if (!zone.contains(e.relatedTarget)) { this.rootEl.classList.remove('de-drop-active'); this.setDropHover(null); }
+    });
+    zone.addEventListener('drop', (e) => {
+      if (!this.isDragCandidate(e)) return;
+      e.preventDefault();
+      e.stopPropagation(); // 阻止 Obsidian 全局的「拖入文件进库」处理，避免重复落盘
+      this.rootEl.classList.remove('de-drop-active');
+      this.setDropHover(null);
+      const targetDir = this.resolveDropDir(e);
+      if (!targetDir) { new Notice('请先打开一个文件夹，再把文件拖进来'); return; }
+      const external = !this._dragSourcePaths || this._dragSourcePaths.size === 0;
+      this.handleDrop(targetDir, external || e.ctrlKey || e.metaKey, e);
+    });
+  }
+
+  /** 拖放落点 → 目标目录（文件夹行 / 面包屑 / 侧边栏项 → 该目录；其余 → 当前目录） */
+  resolveDropDir(e) {
+    const t = e.target && e.target.closest ? e.target : null;
+    if (t) {
+      const row = t.closest('.de-item.is-dir');
+      if (row) return row.dataset.path;
+      const crumb = t.closest('.de-crumb[data-path]');
+      if (crumb) return crumb.dataset.path;
+      const side = t.closest('.de-side-item[data-path]');
+      if (side) return side.dataset.path;
+    }
+    return this.showingDriveSelector ? null : this.currentPath;
+  }
+
+  async handleDrop(targetDir, isCopy, e) {
+    const internal = this._dragSourcePaths && this._dragSourcePaths.size ? [...this._dragSourcePaths] : null;
+    if (internal) {
+      this._dragSourcePaths = null;
+      const res = await transferItems(internal.map(src => ({ src })), targetDir, isCopy ? 'copy' : 'move');
+      this.reportTransfer(res, isCopy ? '已复制' : '已移动', targetDir);
+      this.afterFileChange();
+      return;
+    }
+
+    const items = this.getExternalDropPaths(e);
+    if (!items.length) return;
+    let ok = 0;
+    const failed = [];
+    const withSrc = items.filter(i => i.src).map(i => ({ src: i.src, name: i.name }));
+    if (withSrc.length) {
+      const res = await transferItems(withSrc, targetDir, 'copy');
+      ok += res.ok;
+      failed.push(...res.failed);
+    }
+    // 虚拟文件（微信/Outlook 等拿不到本地路径，只有 File 本体）：按字节流落盘
+    for (const it of items.filter(i => !i.src && i.file)) {
+      const name = it.name || `拖入文件_${Date.now()}`;
+      try {
+        if (it.file.size > 300 * 1024 * 1024) throw new Error('文件超过 300 MB，请先保存到本地再拖入');
+        const dest = safeDestPath(join(targetDir, name), targetDir);
+        writeFileSync(dest, Buffer.from(await it.file.arrayBuffer()));
+        ok++;
+      } catch (err) { failed.push({ name, error: err.message }); }
+    }
+    if (failed.length) new Notice(`${failed.length} 项失败：${failed.slice(0, 3).map(f => `${f.name}（${f.error}）`).join('；')}`, 8000);
+    if (ok) new Notice(`已复制 ${ok} 项到「${basename(targetDir) || targetDir}」`);
+    this.afterFileChange();
+  }
+
+  /** 解析从插件外部（资源管理器/微信等）拖入的文件 */
+  getExternalDropPaths(e) {
+    const items = [];
+    const dt = e.dataTransfer;
+    if (!dt) return items;
+    // ① dataTransfer.files（偶发为空时退回 items，见 electron#41977）
+    const fileList = (dt.files && dt.files.length)
+      ? Array.from(dt.files)
+      : (dt.items ? Array.from(dt.items).filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean) : []);
+    const wu = electron() && electron().webUtils;
+    for (const f of fileList) {
+      // Electron >= 32 移除了 File.path，改用 webUtils.getPathForFile
+      let p = f.path || (wu && wu.getPathForFile ? wu.getPathForFile(f) : null);
+      // 微信等虚拟文件：实际路径是缓存目录里的乱码/临时名，File.name 才是聊天里显示的原名
+      const name = p && f.name && f.name !== basename(p) ? f.name : null;
+      // ② 完全拿不到本地路径：带上 File 本体，落盘时按字节流写入
+      items.push({ src: p || null, name: name || f.name || null, file: p ? null : f });
+    }
+    if (items.length) return items;
+    // ③ 兜底：text/uri-list（file:// URL）
+    const uriList = dt.getData ? dt.getData('text/uri-list') : '';
+    for (const line of uriList.split('\n')) {
+      const m = line.trim().match(/^file:\/\/(.+)$/i);
+      if (!m) continue;
+      let p = m[1];
+      try { p = decodeURIComponent(m[1]); } catch (_) { /* 路径含裸 % 时保留原文，避免 URIError 让整个 drop 静默失效 */ }
+      items.push({ src: p, name: null, file: null });
+    }
+    if (!items.length) {
+      // ④ 什么都没解析出来：把 dataTransfer 里的真实格式打出来，便于定位
+      const types = dt.types ? Array.from(dt.types).join(', ') : '(无)';
+      console.warn('[drive-opener] 未能从拖放数据中解析出文件', { types, files: dt.files ? dt.files.length : 0, items: dt.items ? dt.items.length : 0 });
+      new Notice(`未能识别拖入的内容（浏览器收到的格式：${types}）`, 10000);
+    }
+    return items;
   }
 
   /* =============================================================== */
   /*  框选（Rubber Band Selection）                                     */
   /* =============================================================== */
-
   _bandMouseDown(e) {
-    // 仅左键 + 空白区域
     if (e.button !== 0) return;
-    const listContainer = this.containerEl.querySelector('.de-list-container');
-    if (!listContainer) return;
-    // 必须点击在空白区（非 .de-item、非按钮、非输入框、非预览面板）
-    if (e.target.closest('.de-item, .de-nav-btn, .de-search-input, .de-path, .de-header, .de-header-actions, .de-drive-card, .de-preview-panel')) return;
-    // 排除滚动条点击（overflow:auto 容器右侧滚动条区域）
-    const cr = listContainer.getBoundingClientRect();
-    const scrollbarW = listContainer.offsetWidth - listContainer.clientWidth;
-    if (scrollbarW > 0 && e.clientX > cr.right - scrollbarW - 2) return;
+    const wrap = this.mainEl.querySelector('.de-list-wrap');
+    if (!wrap) return;
+    // 必须按在空白区（条目/表头/预览/输入框/按钮都不是）
+    if (e.target.closest('.de-item, .de-colhead, .de-preview, .de-home, input, button')) return;
+    // 排除滚动条点击
+    const cr = wrap.getBoundingClientRect();
+    const sbw = wrap.offsetWidth - wrap.clientWidth;
+    if (sbw > 0 && e.clientX > cr.right - sbw - 2) return;
+    // 上一次框选若没收到 mouseup（在窗口外松手），先清掉，否则监听器会越挂越多
+    this._bandCancel();
 
-    this._bandContainer = listContainer;
+    const doc = this.doc;
+    this._bandContainer = wrap;
     this._bandStartY = e.clientY;
     this._bandBaseSelection = new Set(this.selectedPaths);
-    this._banding = false; // 还未激活，等移动 > 5px 再激活
+    this._banding = false; // 移动超过 5px 才激活，防止误触
     this._bandSelection = new Set();
-
     this._bandOnMove = (ev) => this._bandMove(ev);
     this._bandOnUp = (ev) => {
       this._bandEnd(ev);
-      document.removeEventListener('mousemove', this._bandOnMove);
-      document.removeEventListener('mouseup', this._bandOnUp);
-      this._bandOnMove = null;
-      this._bandOnUp = null;
+      doc.removeEventListener('mousemove', this._bandOnMove);
+      doc.removeEventListener('mouseup', this._bandOnUp);
+      this._bandOnMove = this._bandOnUp = null;
     };
-    document.addEventListener('mousemove', this._bandOnMove);
-    document.addEventListener('mouseup', this._bandOnUp);
+    doc.addEventListener('mousemove', this._bandOnMove);
+    doc.addEventListener('mouseup', this._bandOnUp);
   }
 
   _bandMove(e) {
-    const listContainer = this._bandContainer;
-    if (!listContainer) return;
-    const dy = Math.abs(e.clientY - this._bandStartY);
-
+    const wrap = this._bandContainer;
+    if (!wrap) return;
     if (!this._banding) {
-      if (dy < 5) return; // 阈值 5px，防止误触
+      if (Math.abs(e.clientY - this._bandStartY) < 5) return;
       this._banding = true;
-      // 保存当前选择快照（如果是 Ctrl+拖拽模式，用来取反）
-      if (!e.ctrlKey && !e.metaKey) {
-        // 非 Ctrl 模式：空白开始，清空之前的选择
-        this.selectedPaths.clear();
-        this._bandBaseSelection.clear();
-      }
+      this._bandRect = wrap.createDiv({ cls: 'de-band-rect' });
+      if (!e.ctrlKey && !e.metaKey) { this.selectedPaths.clear(); this._bandBaseSelection.clear(); }
     }
+    // 指示条用「内容坐标」定位：绝对定位子元素挂在滚动容器里会随内容滚动，必须补 scrollTop
+    const cr = wrap.getBoundingClientRect();
+    const y1 = Math.min(this._bandStartY, e.clientY) - cr.top + wrap.scrollTop;
+    const y2 = Math.max(this._bandStartY, e.clientY) - cr.top + wrap.scrollTop;
+    this._bandRect.style.top = `${y1}px`;
+    this._bandRect.style.height = `${Math.max(1, y2 - y1)}px`;
 
-    // 计算哪些文件被框选
-    const bandMinY = Math.min(this._bandStartY, e.clientY);
-    const bandMaxY = Math.max(this._bandStartY, e.clientY);
-    const items = listContainer.querySelectorAll('.de-item');
-
-    // 遍历所有 item，用 getBoundingClientRect 检测垂直重叠
+    const minY = Math.min(this._bandStartY, e.clientY), maxY = Math.max(this._bandStartY, e.clientY);
     const inBand = new Set();
-    for (const item of items) {
-      const itemRect = item.getBoundingClientRect();
-      if (itemRect.bottom > bandMinY && itemRect.top < bandMaxY) {
-        item.classList.add('band-hover');
-        const path = item.dataset.path;
-        if (path) inBand.add(path);
-      } else {
-        item.classList.remove('band-hover');
-      }
+    for (const item of wrap.querySelectorAll('.de-item')) {
+      const r = item.getBoundingClientRect();
+      const hit = r.bottom > minY && r.top < maxY;
+      item.classList.toggle('band-hover', hit);
+      if (hit && item.dataset.path) inBand.add(item.dataset.path);
     }
-
     this._bandSelection = inBand;
-
-    // 实时更新 selectedPaths
     if (e.ctrlKey || e.metaKey) {
-      // Ctrl 模式：baseSelection 为基础，框内的取反
       this.selectedPaths = new Set(this._bandBaseSelection);
-      for (const p of this._bandSelection) {
-        if (this.selectedPaths.has(p)) this.selectedPaths.delete(p);
-        else this.selectedPaths.add(p);
-      }
+      for (const p of inBand) { if (this.selectedPaths.has(p)) this.selectedPaths.delete(p); else this.selectedPaths.add(p); }
     } else {
-      this.selectedPaths = new Set(this._bandSelection);
+      this.selectedPaths = new Set(inBand);
     }
   }
 
-  _bandEnd(e) {
-    const listContainer = this._bandContainer;
-    if (!listContainer) return;
-
-    // 移除高亮 class
-    for (const item of listContainer.querySelectorAll('.de-item.band-hover')) {
-      item.classList.remove('band-hover');
-    }
-
+  _bandEnd() {
+    const wrap = this._bandContainer;
+    if (this._bandRect) { this._bandRect.remove(); this._bandRect = null; }
+    if (wrap) for (const item of wrap.querySelectorAll('.de-item.band-hover')) item.classList.remove('band-hover');
     if (this._banding) {
-      // 提交最终选择
-      if (this._bandSelection && this._bandSelection.size > 0) {
-        this.previewFilePath = [...this._bandSelection][0];
-      }
-      // 阻止接下来可能触发的空白区 click（会清空选择）
-      this._suppressClick = true;
-      this.render();
+      const first = this._bandSelection && [...this._bandSelection][0];
+      this.previewFilePath = first || null;
+      this.anchorPath = first || null;
+      this._suppressClickUntil = Date.now() + 300; // 吞掉框选结束后紧随其后的 click（会清空选择）
+      this.updateSelectionUI();
     }
-
-    // 重置状态
     this._banding = false;
     this._bandContainer = null;
     this._bandSelection = null;
@@ -2004,222 +2528,390 @@ class DriveExplorerView extends ItemView {
   }
 
   _bandCancel() {
-    // 移除 document 级监听（防止内存泄漏）
-    if (this._bandOnMove) {
-      document.removeEventListener('mousemove', this._bandOnMove);
-      this._bandOnMove = null;
-    }
-    if (this._bandOnUp) {
-      document.removeEventListener('mouseup', this._bandOnUp);
-      this._bandOnUp = null;
-    }
+    const doc = this.doc;
+    if (this._bandOnMove) { doc.removeEventListener('mousemove', this._bandOnMove); this._bandOnMove = null; }
+    if (this._bandOnUp) { doc.removeEventListener('mouseup', this._bandOnUp); this._bandOnUp = null; }
     if (this._bandContainer) {
-      // 移除高亮
-      for (const item of this._bandContainer.querySelectorAll('.de-item.band-hover')) {
-        item.classList.remove('band-hover');
-      }
+      for (const item of this._bandContainer.querySelectorAll('.de-item.band-hover')) item.classList.remove('band-hover');
     }
-    // 恢复之前的选择
-    if (this._bandBaseSelection) {
-      this.selectedPaths = new Set(this._bandBaseSelection);
-    }
+    if (this._bandRect) { this._bandRect.remove(); this._bandRect = null; }
+    if (this._bandBaseSelection && this._banding) this.selectedPaths = new Set(this._bandBaseSelection);
     this._banding = false;
     this._bandContainer = null;
     this._bandSelection = null;
     this._bandBaseSelection = null;
   }
 
-  getIcon(name) {
-    // 无参调用 = Obsidian 渲染标签页图标；此前这里被上面那个空参定义覆盖过（重复方法名，后定义者生效）
-    if (!name) return 'folder';
-    const map = {
-      '.md': '📝',  '.txt': '📄',  '.pdf': '📕',
-      '.doc': '📘', '.docx': '📘',
-      '.xls': '📊', '.xlsx': '📊',
-      '.ppt': '📙', '.pptx': '📙',
-      '.jpg': '🖼️','.jpeg': '🖼️','.png': '🖼️','.gif': '🖼️','.svg': '🖼️','.bmp':'🖼️',
-      '.mp4': '🎬',  '.avi': '🎬',  '.mkv': '🎬',  '.mov': '🎬',
-      '.mp3': '🎵',  '.wav': '🎵',  '.flac':'🎵',
-      '.zip': '📦',  '.rar': '📦',  '.7z': '📦',
-      '.exe': '⚙️',  '.msi': '⚙️',
-      '.html':'🌐',  '.css': '🎨',  '.js': '🟨',  '.py': '🐍',  '.json':'📋',
-      '.torrent':'🧲',  '.dll':'🔧',
-    };
-    return map[extname(name).toLowerCase()] || '📄';
+  /* =============================================================== */
+  /*  键盘                                                           */
+  /* =============================================================== */
+  gridColumns() {
+    const items = this.listEl ? this.listEl.querySelectorAll('.de-item') : [];
+    if (items.length < 2) return 1;
+    const top = items[0].offsetTop;
+    let n = 1;
+    while (n < items.length && items[n].offsetTop === top) n++;
+    return n;
   }
 
-  /** 预览面板 */
-  renderPreviewPanel(container, filePath) {
-    if (!filePath || !existsSync(filePath)) {
-      container.createEl('p', { text: '选择文件以预览', cls: 'de-wps-hint' });
+  onKeyDown(e) {
+    if (e.__de) return; // 已由视图 scope 处理（F2 / Delete / Ctrl+Shift+N / Alt+←→），不重复执行
+    // ⚠️ 在输入框（搜索框/行内重命名）里打字时，插件快捷键一律不生效：
+    //    否则选中文件后再去搜索框按 Delete 删字符，会把文件删进回收站
+    if (this.isTyping(e.target)) return;
+    const mod = e.ctrlKey || e.metaKey;
+    if (e.key === 'F5') { e.preventDefault(); this.refresh(); return; } // 此电脑页也能刷新盘符
+    if (e.altKey && e.key === 'ArrowLeft') { e.preventDefault(); this.goBack(); return; }
+    if (e.altKey && e.key === 'ArrowRight') { e.preventDefault(); this.goForward(); return; }
+    if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); this.goUp(); return; }
+    if (this.showingDriveSelector) return;
+
+    const code = e.code; // 用 e.code 而非 e.key：中文输入法激活时 e.key 可能是 'Process'
+    if (e.key === 'F2') { e.preventDefault(); const sel = this.getSelectedPaths(); if (sel.length) this.renameItem(sel[0]); return; }
+    if (mod && code === 'KeyC') { e.preventDefault(); if (e.shiftKey) this.copyPathSelected(); else this.copyFiles(this.getSelectedPaths()); return; }
+    if (mod && code === 'KeyX') { e.preventDefault(); this.cutFiles(this.getSelectedPaths()); return; }
+    if (mod && code === 'KeyV') { e.preventDefault(); if (e.shiftKey) this.pasteFromOsClipboard(); else this.smartPaste(); return; }
+    if (mod && code === 'KeyA') { e.preventDefault(); this.selectAll(); this.updateSelectionUI(); return; }
+    if (mod && code === 'KeyF') {
+      e.preventDefault();
+      const s = this.toolbarEl.querySelector('.de-search-input');
+      if (s) { s.focus(); s.select(); }
       return;
     }
-    const name = basename(filePath);
-    container.createEl('div', { text: `📄 ${name}`, cls: 'de-preview-title' }).style.cssText = 'font-weight:bold;margin-bottom:8px;font-size:14px;';
-    const ext = extname(filePath).toLowerCase();
+    if (mod && e.shiftKey && code === 'KeyN') { e.preventDefault(); this.createNewItem('folder'); return; }
 
-    try {
-      if (isImageFile(name)) {
-        const st0 = statSync(filePath);
-        if (st0.size > 20 * 1024 * 1024) {
-          container.createEl('p', { text: `⚠️ 图片过大（${formatSize(st0.size)}），已跳过预览`, cls: 'de-wps-hint' });
-          return;
-        }
-        const data = readFileSync(filePath);
-        const b64 = data.toString('base64');
-        const mimeTypes = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
-          '.gif': 'image/gif', '.bmp': 'image/bmp', '.webp': 'image/webp', '.svg': 'image/svg+xml' };
-        const img = container.createEl('img');
-        img.src = `data:${mimeTypes[ext] || 'image/png'};base64,${b64}`;
-        img.style.cssText = 'max-width:100%;max-height:300px;object-fit:contain;border-radius:4px;';
-      } else if (isTextFile(name)) {
-        const text = readTextHead(filePath, 20000);
-        const pre = container.createEl('pre');
-        pre.textContent = text.slice(0, 2000);
-        pre.style.cssText = 'white-space:pre-wrap;word-break:break-all;font-size:11px;max-height:300px;overflow:auto;';
-      } else {
-        const s = statSync(filePath);
-        container.createEl('p', { text: `📏 大小: ${formatSize(s.size)}`, cls: 'de-wps-hint' });
-        container.createEl('p', { text: `📅 修改: ${s.mtime.toLocaleString()}`, cls: 'de-wps-hint' });
-        container.createEl('p', { text: `🔤 类型: ${ext.toUpperCase() || '未知'}`, cls: 'de-wps-hint' });
-      }
-    } catch (e) {
-      container.createEl('p', { text: `❌ ${e.message}`, cls: 'de-err' });
+    if (e.key === 'Delete') { e.preventDefault(); if (this.selectedPaths.size) this.deleteToRecycle(); return; }
+    if (e.key === 'Backspace') { e.preventDefault(); this.goUp(); return; }
+    const onButton = e.target && e.target.tagName === 'BUTTON'; // 焦点在工具栏按钮上时，Enter/空格归按钮
+    if (e.key === 'Enter') { if (onButton) return; e.preventDefault(); this.openSelected(); return; }
+    if (e.key === ' ') { if (onButton) return; e.preventDefault(); this.quickLook(); return; }
+    if (e.key === 'Escape') {
+      if (this._banding) { this._bandCancel(); this.updateSelectionUI(); }
+      else if (this.selectedPaths.size) { this.selectedPaths.clear(); this.anchorPath = null; this.previewFilePath = null; this.updateSelectionUI(); }
+      return;
     }
+
+    const cols = this.viewMode === 'grid' ? this.gridColumns() : 1;
+    if (e.key === 'ArrowDown') { e.preventDefault(); this.moveSelection(cols, e.shiftKey); return; }
+    if (e.key === 'ArrowUp') { e.preventDefault(); this.moveSelection(-cols, e.shiftKey); return; }
+    if (this.viewMode === 'grid' && e.key === 'ArrowRight') { e.preventDefault(); this.moveSelection(1, e.shiftKey); return; }
+    if (this.viewMode === 'grid' && e.key === 'ArrowLeft') { e.preventDefault(); this.moveSelection(-1, e.shiftKey); return; }
+    if (e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      if (!this.entries.length) return;
+      const path = (e.key === 'Home' ? this.entries[0] : this.entries[this.entries.length - 1]).path;
+      if (e.shiftKey) this.selectRange(path); else this.selectOnly(path);
+      this.updateSelectionUI();
+      const row = this.rowOf(path);
+      if (row) row.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  openSelected() {
+    if (this.selectedPaths.size !== 1) return;
+    const entry = this.entryAt([...this.selectedPaths][0]);
+    if (!entry) return;
+    if (entry.isDir) this.navigateTo(entry.path);
+    else this.openFile(entry);
+  }
+
+  quickLook() {
+    if (this.selectedPaths.size !== 1) return;
+    const entry = this.entryAt([...this.selectedPaths][0]);
+    if (entry && !entry.isDir) this.previewFile(entry.path);
   }
 
   /* =============================================================== */
-  /*  导航                                                           */
-  /* =============================================================== */
-  openPath(path) {
-    path = path.replace(/^"(.*)"$/, '$1').trim();
-    if (!existsSync(path)) { new Notice(`❌ 路径不存在: ${path}`); return; }
-    this.showingDriveSelector = false;
-    this.currentPath = path;
-    this.history = [path];
-    this.historyIndex = 0;
-    this.searchQuery = '';
-    this.selectedPaths.clear();
-    this.previewFilePath = null;
-    new Notice(`📂 已打开: ${path}`);
-    this.render();
-  }
-
-  navigateTo(path) {
-    this.slideDir = 'right';
-    this.history = this.history.slice(0, this.historyIndex + 1);
-    this.history.push(path);
-    this.historyIndex = this.history.length - 1;
-    this.currentPath = path;
-    this.searchQuery = '';
-    this._bandCancel();
-    this.selectedPaths.clear();
-    this.previewFilePath = null;
-    this._dragSourcePaths = null; // 导航时清理拖拽状态
-    this.render();
-  }
-
-  goUp() {
-    const p = dirname(this.currentPath);
-    if (p !== this.currentPath) {
-      this.slideDir = 'left';
-      this.history = this.history.slice(0, this.historyIndex + 1);
-      this.history.push(p);
-      this.historyIndex = this.history.length - 1;
-      this.currentPath = p;
-      this.searchQuery = '';
-      this._bandCancel();
-      this.selectedPaths.clear();
-      this.previewFilePath = null;
-      this.render();
-    }
-  }
-
-  goBack() {
-    if (this.historyIndex > 0) {
-      this.slideDir = 'left';
-      this.historyIndex--;
-      this.currentPath = this.history[this.historyIndex];
-      this.searchQuery = '';
-      this._bandCancel();
-      this.selectedPaths.clear();
-      this.previewFilePath = null;
-      this._dragSourcePaths = null;
-      this.render();
-    }
-  }
-
-  goForward() {
-    if (this.historyIndex < this.history.length - 1) {
-      this.slideDir = 'right';
-      this.historyIndex++;
-      this.currentPath = this.history[this.historyIndex];
-      this.searchQuery = '';
-      this._bandCancel();
-      this.selectedPaths.clear();
-      this.previewFilePath = null;
-      this._dragSourcePaths = null;
-      this.render();
-    }
-  }
-
-  /* =============================================================== */
-  /*  文件操作                                                       */
+  /*  打开 / 预览                                                     */
   /* =============================================================== */
   openFile(entry) {
-    // .md 文件在 Obsidian 内打开
-    if (extname(entry.name).toLowerCase() === '.md') {
+    if (extOf(entry.name) === '.md') {
+      // 库内 .md → Obsidian 原生打开
+      const vaultPath = this.app.vault.adapter.getBasePath ? this.app.vault.adapter.getBasePath() : '';
+      if (vaultPath && isPathInside(entry.path, vaultPath)) {
+        const rel = entry.path.slice(vaultPath.length).replace(/^[/\\]/, '').replace(/\\/g, '/');
+        const file = this.app.vault.getAbstractFileByPath(rel);
+        if (file instanceof TFile) { this.app.workspace.getLeaf('tab').openFile(file); return; }
+      }
+      // 库外 .md：尝试在标签页里直接显示内容；只有内容真的显示出来了才算成功，
+      // 否则（Obsidian 不接受 source 状态 / 留下空标签）关掉空标签、改用系统程序打开
       try {
-        // 如果文件在 vault 内，直接用 Obsidian API
-        const vaultPath = this.app.vault.adapter.getBasePath?.() || '';
-        if (vaultPath && entry.path.startsWith(vaultPath)) {
-          const relativePath = entry.path.slice(vaultPath.length).replace(/^[/\\]/, '').replace(/\\/g, '/');
-          const file = this.app.vault.getAbstractFileByPath(relativePath);
-          if (file instanceof TFile) {
-            this.app.workspace.getLeaf('tab').openFile(file);
-            return;
-          }
-        }
-        // 文件在 vault 外，使用额外命令打开
+        const content = readFileSync(entry.path, 'utf8');
+        const norm = (s) => String(s || '').replace(/\r\n/g, '\n').trim();
         const leaf = this.app.workspace.getLeaf('tab');
-        // 使用 Obsidian 的 markdown 阅读能力：通过创建临时 vault 链接
-        // 最佳方式：用 child_process 调用 obsidian 或使用系统打开
-        // 这里使用 Obsidian 的 MarkdownView
-        const content = readFileSync(entry.path, 'utf-8');
-        leaf.setEphemeralState?.({ source: content });
-        // 直接在新标签页显示内容
-        leaf.setViewState({
-          type: 'markdown',
-          state: { content, basePath: entry.path }
-        });
-        this.app.workspace.revealLeaf(leaf);
+        Promise.resolve(leaf.setViewState({ type: 'markdown', state: { mode: 'source', source: content } }))
+          .then(() => {
+            const v = leaf.view;
+            const shown = v && typeof v.getViewData === 'function' ? v.getViewData() : '';
+            if (shown && norm(shown) === norm(content)) return;
+            if (!v || !v.file) leaf.detach(); // v.file 存在说明打开的是库内笔记，不能替用户关掉
+            openWithSystem(entry.path);
+            new Notice('Obsidian 无法直接打开库外的 Markdown 文件，已用系统程序打开');
+          })
+          .catch(() => openWithSystem(entry.path));
         return;
-      } catch (e) {
-        // Fallback: 系统打开
-        try { exec(`start "" "${entry.path}"`); } catch {}
+      } catch (_) { /* 读取失败 → 系统打开 */ }
+    }
+    openWithSystem(entry.path);
+  }
+
+  previewFile(path) { new FilePreviewModal(this.app, path).open(); }
+
+  /* =============================================================== */
+  /*  剪贴板                                                         */
+  /* =============================================================== */
+  async copyFiles(sources) {
+    if (!sources || !sources.length) return;
+    fileClipboard.push(sources, 'copy');
+    try {
+      await writeOsFileList(sources);
+      new Notice(sources.length === 1 ? `已复制「${basename(sources[0])}」，可在任意软件中粘贴` : `已复制 ${sources.length} 项，可在任意软件中粘贴`);
+    } catch (err) {
+      console.error('Drive Opener: 系统剪贴板写入失败', err);
+      new Notice(`系统剪贴板写入失败：${err.message}\n（插件内粘贴仍然可用）`, 8000);
+    }
+  }
+
+  async cutFiles(sources) {
+    if (!sources || !sources.length) return;
+    fileClipboard.push(sources, 'cut');
+    new Notice(`正在剪切 ${sources.length} 项…`);
+    try {
+      // 带 MOVE 标记写入系统剪贴板：粘到资源管理器也是「移动」而不是复制
+      await writeOsFileList(sources, { cut: true });
+      new Notice(`已剪切 ${sources.length} 项，在本插件或资源管理器里粘贴都会移动文件`);
+    } catch (err) {
+      console.error('Drive Opener: 系统剪贴板写入失败', err);
+      new Notice(`已剪切 ${sources.length} 项（仅本插件内粘贴有效；系统剪贴板写入失败：${err.message}）`, 8000);
+    }
+  }
+
+  copyPathSelected() {
+    const paths = this.getSelectedPaths();
+    if (!paths.length) return;
+    if (writeTextToClipboard(paths.join('\n'))) new Notice(paths.length === 1 ? `已复制路径：${basename(paths[0])}` : `已复制 ${paths.length} 条路径`);
+    else new Notice('复制路径失败');
+  }
+
+  /**
+   * 智能粘贴（Ctrl+V）：
+   * - 系统剪贴板里的文件与插件内最近一条相同 → 走插件内条目（保留「剪切 = 移动」语义）
+   * - 系统剪贴板里有别的文件（资源管理器/微信里复制的）→ 直接粘贴它们
+   * - 系统剪贴板没有文件 → 回退到插件内剪贴板
+   * 读系统剪贴板走常驻 PowerShell 桥（热态几十毫秒，不再每次冷启动 1~1.5 秒）。
+   */
+  async smartPaste(destDir = this.currentPath) {
+    const now = Date.now();
+    if (now - this._lastPasteAt < 350) return; // keydown 与原生 paste 事件去重
+    this._lastPasteAt = now;
+    if (this.showingDriveSelector || !destDir) { new Notice('请先打开一个文件夹再粘贴'); return; }
+
+    const os = await readOsClipboard();
+    const top = fileClipboard.items[0];
+    // 只有「同一批文件 + 语义一致（都是复制 / 都是剪切）」才走插件内条目；
+    // 否则以系统剪贴板为准——否则一条旧的内部剪切记录会把用户刚在资源管理器里复制的文件搬走
+    if (top && samePathSet(os.files, top.sources) && (top.action === 'cut') === os.cut) return this.pasteClipboardItem(top, destDir);
+    if (os.files.length) return this.pasteOsFiles(os.files, os.cut, destDir);
+    if (top) return this.pasteClipboardItem(top, destDir);
+    new Notice('剪贴板里没有文件（只支持在资源管理器里复制的文件）');
+  }
+
+  /** 强制从系统剪贴板粘贴（Ctrl+Shift+V） */
+  async pasteFromOsClipboard() {
+    const now = Date.now();
+    if (now - this._lastPasteAt < 350) return;
+    this._lastPasteAt = now;
+    if (this.showingDriveSelector || !this.currentPath) { new Notice('请先打开一个文件夹再粘贴'); return; }
+    const os = await readOsClipboard();
+    if (!os.files.length) { new Notice('系统剪贴板里没有文件（纯文本/图片内容读不到）'); return; }
+    return this.pasteOsFiles(os.files, os.cut);
+  }
+
+  async pasteOsFiles(files, cut = false, destDir = this.currentPath) {
+    // 资源管理器里 Ctrl+X 复制的内容带「剪切」语义 → 粘贴后删除源（与资源管理器一致）
+    const res = await transferItems(files.map(src => ({ src })), destDir, cut ? 'move' : 'copy');
+    this.reportTransfer(res, cut ? '已移动' : '已粘贴', destDir);
+    this.afterFileChange();
+  }
+
+  async pasteClipboardItem(item, destDir = this.currentPath) {
+    if (this.showingDriveSelector || !destDir) { new Notice('请先打开一个文件夹再粘贴'); return; }
+    const cut = item.action === 'cut';
+    const res = await transferItems(item.sources.map(src => ({ src })), destDir, cut ? 'move' : 'copy');
+    // 剪切条目只有全部成功才消费，失败时保留以便重试（防丢源）
+    if (cut && !res.failed.length && !res.skipped.length) fileClipboard.remove(item);
+    this.reportTransfer(res, cut ? '已移动' : '已粘贴', destDir);
+    this.afterFileChange();
+  }
+
+  showPasteMenu() { new PasteSelectModal(this.app, this).open(); }
+
+  reportTransfer(res, verb, destDir) {
+    if (res.failed.length) new Notice(`${res.failed.length} 项失败：${res.failed.slice(0, 3).map(f => `${f.name}（${f.error}）`).join('；')}`, 8000);
+    if (res.skipped.length) new Notice(`${res.skipped.length} 项已跳过：${res.skipped.slice(0, 3).map(s => `${s.name}（${s.reason}）`).join('；')}`, 6000);
+    if (res.ok) new Notice(`${verb} ${res.ok} 项到「${basename(destDir) || destDir}」`);
+    if (!res.ok && !res.failed.length && !res.skipped.length) new Notice('没有可操作的项目');
+  }
+
+  /** 文件增删改之后：重读目录、清理失效选中、重绘列表 */
+  afterFileChange() {
+    if (this.showingDriveSelector) { this.render(); return; }
+    this.loadEntries();
+    this.selectedPaths = new Set([...this.selectedPaths].filter(p => this.entryAt(p)));
+    if (this.anchorPath && !this.entryAt(this.anchorPath)) this.anchorPath = null;
+    this.renderRows();
+    this.renderStatus();
+    this.renderPreview();
+  }
+
+  /* =============================================================== */
+  /*  新建 / 重命名 / 删除 / 压缩                                     */
+  /* =============================================================== */
+  async createNewItem(type) {
+    if (this.showingDriveSelector || !this.currentPath) { new Notice('请先进入一个文件夹再新建'); return; }
+    const base = { folder: '新建文件夹', text: '新建文本文档.txt', word: '新建 Word 文档.docx', excel: '新建 Excel 表格.xlsx' }[type];
+    if (!base) return;
+    const targetPath = safeDestPath(join(this.currentPath, base), this.currentPath);
+    try {
+      if (type === 'folder') mkdirSync(targetPath);
+      else if (type === 'text') writeFileSync(targetPath, '', 'utf8');
+      else await createOfficeDoc(targetPath, type === 'word' ? COM.word : COM.excel);
+      this.afterFileChange();
+      this.selectOnly(targetPath);
+      this.updateSelectionUI();
+      const row = this.rowOf(targetPath);
+      if (row) row.scrollIntoView({ block: 'nearest' });
+      this.renameItem(targetPath); // 建完立刻改名（与资源管理器一致）
+    } catch (e) {
+      new Notice(`创建失败：${e.message}`);
+    }
+  }
+
+  /** 行内重命名（与资源管理器一致：F2 → 名称变输入框，Enter 确认，Esc 取消） */
+  renameItem(path) {
+    const row = this.rowOf(path);
+    const entry = this.entryAt(path);
+    const nameEl = row && row.querySelector('.de-name');
+    if (!row || !entry || !nameEl) return;
+    const oldName = entry.name;
+    const input = this.doc.createElement('input');
+    input.className = 'de-rename-input';
+    input.type = 'text';
+    input.spellcheck = false;
+    input.value = oldName;
+    nameEl.replaceWith(input);
+    row.draggable = false;
+    let done = false;
+    const finish = (commit) => {
+      if (done) return;
+      done = true;
+      const v = input.value.trim();
+      const fail = (msg) => { if (msg) new Notice(msg); this.afterFileChange(); this.focusList(); };
+      if (!commit || !v || v === oldName) return fail('');
+      if (/[\\/:*?"<>|]/.test(v) || v === '.' || v === '..') return fail('名称含非法字符（\\ / : * ? " < > |）');
+      const newPath = join(dirname(path), v);
+      // ⚠️ renameSync 在 Windows 上会静默覆盖同名文件，必须先查重；
+      //    仅大小写不同的改名不算撞名（existsSync 不区分大小写）
+      if (existsSync(newPath) && !samePath(path, newPath)) return fail(`已存在同名项目：${v}`);
+      try { renameSync(path, newPath); } catch (err) { return fail(`重命名失败：${err.message}`); }
+      this.selectedPaths.delete(path);
+      this.selectedPaths.add(newPath);
+      this.anchorPath = newPath;
+      if (this.previewFilePath === path) this.previewFilePath = newPath;
+      this.afterFileChange();
+      this.focusList();
+    };
+    input.addEventListener('keydown', (e) => {
+      e.stopPropagation();
+      if (e.key === 'Enter') { e.preventDefault(); finish(true); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+    });
+    input.addEventListener('blur', () => finish(true));
+    for (const evt of ['mousedown', 'click', 'dblclick']) input.addEventListener(evt, (e) => e.stopPropagation());
+    input.focus();
+    // 默认选中主文件名（不含扩展名）
+    input.setSelectionRange(0, oldName.length - extname(oldName).length);
+  }
+
+  async deleteToRecycle() {
+    const targets = this.getSelectedPaths();
+    if (!targets.length) return;
+    // 按盘符类型判断回收站是否可靠：U 盘 / 网络盘 / 光盘上删除可能是永久的（哪怕盘符是 D:），先确认
+    const risky = targets.filter(p => {
+      const d = this.drives.find(x => normPath(p).startsWith(normPath(x.path)));
+      return d ? d.type !== '本地磁盘' : !/^[CD]:\\/i.test(p);
+    });
+    if (risky.length) {
+      const drives = [...new Set(risky.map(p => p.slice(0, 2)))].join('、');
+      const msg = `驱动器 <b>${escapeHtml(drives)}</b> 上的 ${risky.length} 项可能<b>不支持回收站</b>，删除后将<b>永久丢失，无法恢复</b>。`
+        + (targets.length > risky.length ? '<br><br>其余项目仍会正常移入回收站。' : '')
+        + '<br><br>确定要继续吗？';
+      const confirmed = await new Promise((resolve) => { new ConfirmDeleteModal(this.app, msg, resolve).open(); });
+      if (!confirmed) { new Notice('已取消删除'); return; }
+    }
+    let ok = 0;
+    const failed = [];
+    for (const p of targets) {
+      try { await moveToTrash(p); ok++; }
+      catch (e) { failed.push(`${basename(p)}（${e.message}）`); }
+    }
+    new Notice(failed.length ? `已删除 ${ok} 项，${failed.length} 项失败：${failed.slice(0, 3).join('；')}` : `已将 ${ok} 项移入回收站`);
+    this.selectedPaths.clear();
+    this.anchorPath = null;
+    this.previewFilePath = null;
+    this.afterFileChange();
+  }
+
+  async compress(targets, format = 'zip') {
+    if (!targets || !targets.length) return;
+    const base = targets.length === 1 ? basename(targets[0]) : `归档_${Date.now()}`;
+    const archivePath = safeDestPath(join(this.currentPath, `${base}.${format}`), this.currentPath);
+    try {
+      if (format === 'zip' && !is7zInstalled()) await compressWithPowerShell(targets, archivePath);
+      else await compressWith7z(targets, archivePath, format);
+      new Notice(`已压缩为 ${basename(archivePath)}`);
+    } catch (e) {
+      new Notice(`压缩失败：${e.message}`);
+    }
+    this.afterFileChange();
+  }
+
+  async extractArchive(entry) {
+    if (!isArchiveFile(entry.name)) { new Notice(`不支持的压缩格式：${extOf(entry.name)}`); return; }
+    // 同名文件夹已存在时另起一个（7z -y / tar / Expand-Archive -Force 都会直接覆盖同名文件）
+    const outDir = safeDestPath(join(this.currentPath, basename(entry.name, extOf(entry.name))), this.currentPath);
+    try {
+      if (is7zInstalled()) {
+        await extractWith7z(entry.path, outDir);
+      } else if (extOf(entry.name) === '.zip') {
+        // 7z → tar → PowerShell 三级降级（Expand-Archive 只支持标准 Deflate）
+        if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true });
+        try { await extractWithTar(entry.path, outDir); }
+        catch (_) { await extractWithPowerShell(entry.path, outDir); }
+      } else {
+        new Notice('请先安装 7-Zip 以解压此格式');
         return;
       }
-    }
-
-    // 其他文件: 系统打开
-    try {
-      new Notice(`📂 正在打开: ${entry.name}`);
-      exec(`start "" "${entry.path}"`, (error) => {
-        if (error) new Notice(`❌ 打开失败: ${error.message}`);
-      });
+      new Notice(`已解压到「${basename(outDir)}」`);
     } catch (e) {
-      new Notice(`❌ 无法打开文件: ${e.message}`);
+      new Notice(`解压失败：${e.message}`);
     }
+    this.afterFileChange();
   }
 
-  /** 预览文件（在新弹窗中） */
-  previewFile(filePath) {
-    new FilePreviewModal(this.app, filePath).open();
+  /* =============================================================== */
+  /*  个人收藏（侧边栏固定文件夹）                                      */
+  /* =============================================================== */
+  pinFolder(path) {
+    if (!this.pinned.includes(path)) { this.pinned.push(path); savePinned(this.pinned); }
+    this.renderSidebar();
+    new Notice(`已固定「${basename(path) || path}」到侧边栏`);
   }
 
-  getTargetPaths(entry) {
-    if (this.selectedPaths.size > 0) return [...this.selectedPaths];
-    return [entry.path];
+  unpinFolder(path) {
+    this.pinned = this.pinned.filter(p => p !== path);
+    savePinned(this.pinned);
+    this.renderSidebar();
   }
 
   /* =============================================================== */
@@ -2227,638 +2919,83 @@ class DriveExplorerView extends ItemView {
   /* =============================================================== */
   showContextMenu(event, entry) {
     const menu = new Menu();
-    const targets = this.getTargetPaths(entry);
-    const isSingle = targets.length === 1;
-    const ext = extname(entry.name).toLowerCase();
+    const targets = this.selectedPaths.has(entry.path) && this.selectedPaths.size ? [...this.selectedPaths] : [entry.path];
+    const single = targets.length === 1;
+    const pasteDir = single && entry.isDir ? entry.path : this.currentPath;
 
-    // 复制/剪切/粘贴
-    menu.addItem(i => i.setTitle('📋 复制').setIcon('copy').onClick(() => this.copyFiles(entry)));
-    menu.addItem(i => i.setTitle('✂️ 剪切').setIcon('scissors').onClick(() => this.cutFiles(entry)));
-    if (fileClipboard.items.length > 0) {
-      menu.addItem(i => i.setTitle('📝 粘贴到这里').setIcon('paste').onClick(() => this.pasteFiles()));
-      if (fileClipboard.items.length > 1) {
-        menu.addItem(i => i.setTitle('📋 选择粘贴内容…').setIcon('clipboard-list').onClick(() => this.showPasteMenu()));
-      }
-    } else {
-      menu.addItem(i => i.setTitle('📝 从系统剪贴板粘贴').setIcon('paste').onClick(() => this.pasteFromOsClipboard()));
+    if (single) {
+      menu.addItem(i => i.setTitle('打开').setIcon(entry.isDir ? 'folder-open' : 'file').onClick(() => {
+        if (entry.isDir) this.navigateTo(entry.path); else this.openFile(entry);
+      }));
+      if (!entry.isDir) menu.addItem(i => i.setTitle('快速查看').setIcon('eye').onClick(() => this.previewFile(entry.path)));
+      menu.addSeparator();
     }
 
-    menu.addSeparator();
+    menu.addItem(i => i.setTitle('复制').setIcon('copy').onClick(() => this.copyFiles(targets)));
+    menu.addItem(i => i.setTitle('剪切').setIcon('scissors').onClick(() => this.cutFiles(targets)));
+    if (pasteDir) {
+      menu.addItem(i => i.setTitle(single && entry.isDir ? '粘贴到此文件夹' : '粘贴到当前文件夹').setIcon('clipboard')
+        .onClick(() => this.smartPaste(pasteDir)));
+    }
+    if (fileClipboard.items.length > 1) {
+      menu.addItem(i => i.setTitle('剪贴板历史…').setIcon('clipboard-list').onClick(() => this.showPasteMenu()));
+    }
+    menu.addItem(i => i.setTitle('复制路径').setIcon('link').onClick(() => this.copyPathSelected()));
 
-    // 压缩
-    menu.addItem(i => i.setTitle('🗜️ 压缩为 ZIP').setIcon('package').onClick(() => this.compressToZip(targets)));
+    menu.addSeparator();
+    if (single) menu.addItem(i => i.setTitle('重命名').setIcon('pencil').onClick(() => this.renameItem(entry.path)));
+    if (!single) menu.addItem(i => i.setTitle('批量重命名…').setIcon('pencil').onClick(() => new BatchRenameModal(this.app, targets, () => this.afterFileChange()).open()));
+    if (entry.isDir) menu.addItem(i => i.setTitle('固定到侧边栏').setIcon('pin').onClick(() => this.pinFolder(entry.path)));
+    menu.addItem(i => i.setTitle('移到回收站').setIcon('trash-2').onClick(() => this.deleteToRecycle()));
+
+    menu.addSeparator();
+    menu.addItem(i => i.setTitle('压缩为 ZIP').setIcon('package').onClick(() => this.compress(targets, 'zip')));
     if (is7zInstalled()) {
-      menu.addItem(i => i.setTitle('🗜️ 压缩为 7z').setIcon('package').onClick(() => this.compressTo7z(targets)));
+      // 7-Zip 只能解压 RAR、不能创建 RAR，所以不提供「压缩为 RAR」
+      menu.addItem(i => i.setTitle('压缩为 7z').setIcon('package').onClick(() => this.compress(targets, '7z')));
     }
-    if (['.zip','.7z','.rar','.tar','.gz','.bz2','.xz','.tgz'].includes(ext)) {
-      menu.addItem(i => i.setTitle('📂 解压到当前目录').setIcon('folder-plus').onClick(() => this.extractArchive(entry)));
-    }
-
-    menu.addSeparator();
-
-    // 重命名
-    if (isSingle) {
-      menu.addItem(i => i.setTitle('✏️ 重命名').setIcon('pencil').onClick(() => this.renameItem(entry)));
-    }
-    if (targets.length > 1) {
-      menu.addItem(i => i.setTitle('✏️ 批量重命名…').setIcon('pencil').onClick(() => {
-        new BatchRenameModal(this.app, targets, this.currentPath, () => this.render()).open();
-      }));
+    if (single && isArchiveFile(entry.name)) {
+      menu.addItem(i => i.setTitle('解压到当前文件夹').setIcon('folder-plus').onClick(() => this.extractArchive(entry)));
     }
 
-    // 删除
-    menu.addItem(i => i.setTitle('🗑️ 移动到回收站').setIcon('trash').onClick(() => this.deleteToRecycle(entry)));
-
-    menu.addSeparator();
-
-    // 预览
-    if (!entry.isDir) {
-      menu.addItem(i => i.setTitle('👁️ 预览').setIcon('eye').onClick(() => {
-        if (isImageFile(entry.name) || isTextFile(entry.name) || isPDFFile(entry.name)) {
-          this.previewFile(entry.path);
-        } else {
-          this.openFile(entry);
-        }
-      }));
-    }
-
-    // 引用
-    if (entry.isDir) {
-      menu.addItem(i => i.setTitle('插入文件夹索引').setIcon('list').onClick(() => this.insertFolderIndex(entry)));
-    } else {
-      menu.addItem(i => i.setTitle('插入文件引用').setIcon('link').onClick(() => this.insertFileRef(entry)));
-    }
-    menu.addItem(i => i.setTitle('🔗 复制路径').setIcon('copy').onClick(() => this.copyText(entry.path)));
-
-    // WPS 快捷转换
-    if (isOfficeFile(entry.name) && targets.length === 1) {
+    if (single) {
       menu.addSeparator();
-      menu.addItem(i => i.setTitle('📄 转为 PDF').setIcon('file-text').onClick(() => {
-        convertToPDF(entry.path);
-      }));
+      if (entry.isDir) menu.addItem(i => i.setTitle('插入文件夹索引').setIcon('list').onClick(() => this.insertFolderIndex(entry)));
+      else menu.addItem(i => i.setTitle('插入文件引用').setIcon('file-symlink').onClick(() => this.insertFileRef(entry)));
+      if (isOfficeFile(entry.name)) menu.addItem(i => i.setTitle('转换为 PDF').setIcon('file-text').onClick(() => convertToPDF(entry.path)));
+      if (isPDFFile(entry.name)) menu.addItem(i => i.setTitle('转为 Word').setIcon('file-text').onClick(() => convertPdfToWord(entry.path)));
     }
-    if (isPDFFile(entry.name) && targets.length === 1) {
-      if (!isOfficeFile(entry.name)) {
-        menu.addSeparator();
-      }
-      menu.addItem(i => i.setTitle('📝 转为 Word').setIcon('file-text').onClick(() => {
-        convertPdfToWord(entry.path);
-      }));
+    if (isOfficeFile(entry.name) || isPDFFile(entry.name) || !single) {
+      menu.addItem(i => i.setTitle('文件工具…').setIcon('wrench').onClick(() => new WPSToolModal(this.app, this, targets).open()));
     }
-
-    // WPS工具
-    if ((isOfficeFile(entry.name) || isPDFFile(entry.name)) && targets.length === 1) {
-      menu.addItem(i => i.setTitle('🛠️ 文件工具').setIcon('wrench').onClick(() => {
-        new WPSToolModal(this.app, entry, this).open();
-      }));
-    } else if (targets.length > 1) {
+    if (single && !entry.isDir) {
       menu.addSeparator();
-      menu.addItem(i => i.setTitle('🛠️ 批量工具').setIcon('wrench').onClick(() => {
-        new WPSToolModal(this.app, entry, this).open();
-      }));
+      menu.addItem(i => i.setTitle('在系统中打开').setIcon('external-link').onClick(() => openWithSystem(entry.path)));
     }
-
-    menu.addSeparator();
-    menu.addItem(i => i.setTitle('🖥️ 在系统中打开').setIcon('external-link').onClick(() => this.openFile(entry)));
-
     menu.showAtMouseEvent(event);
   }
 
-  /* =============================================================== */
-  /*  新建菜单                                                       */
-  /* =============================================================== */
   showNewMenu(event) {
     const menu = new Menu();
-    menu.addItem(i => i.setTitle('📁 新建文件夹').setIcon('folder').onClick(() => this.createNewItem('folder')));
-    menu.addItem(i => i.setTitle('📝 新建文本文档').setIcon('file').onClick(() => this.createNewItem('text')));
+    const inDir = !this.showingDriveSelector && !!this.currentPath;
+    menu.addItem(i => i.setTitle('新建文件夹').setIcon('folder-plus').onClick(() => this.createNewItem('folder')));
+    menu.addItem(i => i.setTitle('新建文本文档').setIcon('file-plus').onClick(() => this.createNewItem('text')));
+    menu.addItem(i => i.setTitle('新建 Word 文档').setIcon('file-text').onClick(() => this.createNewItem('word')));
+    menu.addItem(i => i.setTitle('新建 Excel 表格').setIcon('table').onClick(() => this.createNewItem('excel')));
     menu.addSeparator();
-    menu.addItem(i => i.setTitle('📄 新建 Word 文档').setIcon('file-text').onClick(() => this.createNewItem('word')));
-    menu.addItem(i => i.setTitle('📊 新建 Excel 表格').setIcon('table').onClick(() => this.createNewItem('excel')));
-
-    if (fileClipboard.items.length > 0) {
-      menu.addSeparator();
-      menu.addItem(i => i.setTitle('📝 粘贴').setIcon('paste').onClick(() => this.pasteFiles()));
-      if (fileClipboard.items.length > 1) {
-        menu.addItem(i => i.setTitle('📋 选择粘贴内容…').setIcon('clipboard-list').onClick(() => this.showPasteMenu()));
-      }
-    } else {
-      menu.addSeparator();
-      menu.addItem(i => i.setTitle('📝 从系统剪贴板粘贴').setIcon('paste').onClick(() => this.pasteFromOsClipboard()));
+    menu.addItem(i => i.setTitle(inDir ? '粘贴' : '粘贴（请先打开一个文件夹）').setIcon('clipboard').onClick(() => this.smartPaste()));
+    if (fileClipboard.items.length > 1) {
+      menu.addItem(i => i.setTitle('剪贴板历史…').setIcon('clipboard-list').onClick(() => this.showPasteMenu()));
     }
-
+    menu.addSeparator();
+    menu.addItem(i => i.setTitle('刷新').setIcon('refresh-cw').onClick(() => this.refresh()));
     menu.showAtMouseEvent(event);
-  }
-
-  async createNewItem(type) {
-    let baseName, createFn;
-    switch (type) {
-      case 'folder': baseName = '新建文件夹'; createFn = async (p) => { mkdirSync(p); }; break;
-      case 'text': baseName = '新建文本文档.txt'; createFn = async (p) => { writeFileSync(p, '', 'utf8'); }; break;
-      case 'word': baseName = '新建 Word 文档.docx'; createFn = (p) => this.createWordDoc(p); break;
-      case 'excel': baseName = '新建 Excel 表格.xlsx'; createFn = (p) => this.createExcelDoc(p); break;
-      default: return;
-    }
-    if (!this.currentPath) { new Notice('⚠️ 请先进入一个文件夹再新建'); return; }
-    let targetPath = join(this.currentPath, baseName);
-    if (existsSync(targetPath)) {
-      const ext = extname(baseName);
-      const stem = baseName.slice(0, -ext.length);
-      for (let i = 1; i < 999; i++) {
-        targetPath = join(this.currentPath, `${stem} (${i})${ext}`);
-        if (!existsSync(targetPath)) break;
-      }
-    }
-    try {
-      await createFn(targetPath);
-      new Notice(`✅ 已创建: ${basename(targetPath)}`);
-      this.selectedPaths.clear();
-      this.selectedPaths.add(targetPath);
-      this.render();
-      setTimeout(() => {
-        this.renameItem({ name: basename(targetPath), path: targetPath });
-      }, 50);
-    } catch (e) {
-      new Notice(`❌ 创建失败: ${e.message}`);
-    }
-  }
-
-  async createWordDoc(path) {
-    const script = `
-      try {
-        $app = New-Object -ComObject Kwps.Application; $app.Visible = $false;
-        $doc = $app.Documents.Add();
-        $doc.SaveAs('${path.replace(/'/g, "''")}'); $doc.Close(); $app.Quit(); Write-Output 'ok';
-      } catch { Write-Output 'fail' }
-    `;
-    const result = await runPowershell(script);
-    if (result !== 'ok') { writeFileSync(path, '', 'utf8'); new Notice('⚠️ WPS 未检测到，已创建空白文件'); }
-  }
-
-  async createExcelDoc(path) {
-    const script = `
-      try {
-        $app = New-Object -ComObject Ket.Application; $app.Visible = $false;
-        $wb = $app.Workbooks.Add();
-        $wb.SaveAs('${path.replace(/'/g, "''")}'); $wb.Close(); $app.Quit(); Write-Output 'ok';
-      } catch { Write-Output 'fail' }
-    `;
-    const result = await runPowershell(script);
-    if (result !== 'ok') { writeFileSync(path, '', 'utf8'); new Notice('⚠️ WPS 未检测到，已创建空白文件'); }
-  }
-
-  /* =============================================================== */
-  /*  系统剪贴板操作                                                   */
-  /* =============================================================== */
-  copyFiles(entry) {
-    const sources = this.getTargetPaths(entry);
-    // ① 内部多点剪贴板（用于 Drive Opener 内部粘贴）
-    fileClipboard.push(sources, 'copy');
-    // ② 先显示通知（内部剪贴板已就绪，可立即粘贴）
-    if (sources.length === 1) new Notice(`📋 已复制: ${basename(sources[0])}`);
-    else new Notice(`📋 已复制 ${sources.length} 项`);
-    // ③ 系统剪贴板后台静默更新（粘贴到资源管理器用）
-    copyFilesToOsClipboard(sources).catch((err) => {
-      console.error(`Drive Opener: 系统剪贴板更新失败: ${err.message}`);
-    });
-  }
-
-  /** 复制文件路径（纯文本）— 粘贴到对话框/笔记中引用文件 */
-  copyFilePath(entry) {
-    const sources = this.getTargetPaths(entry);
-    const text = sources.join('\n');
-    navigator.clipboard.writeText(text).then(() => {
-      if (sources.length === 1) new Notice(`🔗 已复制路径: ${basename(sources[0])}`);
-      else new Notice(`🔗 已复制 ${sources.length} 个路径`);
-    }).catch(() => {
-      // Electron 中 navigator.clipboard 常静默失败，降级到 textarea 方案
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand('copy');
-      document.body.removeChild(ta);
-      if (sources.length === 1) new Notice(`🔗 已复制路径: ${basename(sources[0])}`);
-      else new Notice(`🔗 已复制 ${sources.length} 个路径`);
-    });
-  }
-
-  cutFiles(entry) {
-    const sources = this.getTargetPaths(entry);
-    fileClipboard.push(sources, 'cut');
-    new Notice(`✂️ 已剪切 ${sources.length} 项 (剪贴板: ${fileClipboard.items.length} 项)`);
-  }
-
-  async pasteFiles() {
-    if (fileClipboard.items.length === 0) return;
-    const item = fileClipboard.items[0];
-    const destDir = this.currentPath;
-    if (!destDir) { new Notice('⚠️ 请先进入一个文件夹再粘贴'); return; }
-    let copied = 0, errors = 0, skipped = 0;
-    new Notice(`⏳ 正在粘贴 ${item.sources.length} 项…`);
-    for (const src of item.sources) {
-      try {
-        // ① 防自嵌套：目标在源内部时，复制完再删源会把副本一起删掉（旧实现会整目录丢失）
-        if (isPathInside(destDir, src)) {
-          skipped++;
-          new Notice(`⚠️ 不能把「${basename(src)}」粘贴到它自己的子目录`);
-          continue;
-        }
-        // ② 剪切回原目录 = 空操作（否则会被 safeDestPath 改名成 "xxx (1)"，原名消失）
-        if (item.action === 'cut' && dirname(src).replace(/\\/g, '/').toLowerCase() === destDir.replace(/\\/g, '/').toLowerCase()) {
-          skipped++;
-          continue;
-        }
-        const dest = safeDestPath(src, destDir);
-        const isDir = statSync(src).isDirectory();
-        if (isDir) await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest));
-        else await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); });
-        if (item.action === 'cut') {
-          // ③ 删源失败（只读/被占用）不能让用户以为"没动过"：明确告知已复制但源未删
-          try {
-            if (isDir) {
-              const left = removeDirRecursive(src);
-              if (left > 0) throw new Error(`源目录还有 ${left} 项未能删除（可能被占用或只读）`);
-            } else unlinkSync(src);
-          } catch (delErr) {
-            throw new Error(`已复制到目标，但源未删除：${delErr.message}`);
-          }
-        }
-        copied++;
-      } catch (e) {
-        errors++;
-        new Notice(`❌ 操作失败: ${basename(src)} - ${e.message}`);
-      }
-    }
-    // 只有全部成功才消费剪切条目，失败时保留以便重试（防丢源）
-    if (item.action === 'cut' && errors === 0 && skipped === 0) fileClipboard.items.shift();
-    new Notice(`✅ 粘贴完成: ${copied} 项${errors > 0 ? `，${errors} 项失败` : ''}`);
-    this.render();
-  }
-
-  showPasteMenu() {
-    if (fileClipboard.items.length <= 1) { this.pasteFiles(); return; }
-    new PasteSelectModal(this.app, this.currentPath, this).open();
-  }
-
-  /**
-   * 从 Windows 系统剪贴板粘贴（在资源管理器里 Ctrl+C 复制的文件）。
-   * 插件内置的 fileClipboard 只在 Obsidian 内部有效，读不到系统剪贴板的 CF_HDROP，
-   * 所以外部复制必须走这条 PowerShell 读取路径。
-   */
-  async pasteFromOsClipboard() {
-    const destDir = this.currentPath;
-    if (!destDir) { new Notice('⚠️ 请先进入一个文件夹再粘贴'); return; }
-    new Notice('⏳ 正在读取系统剪贴板…');
-    const sources = await getOsClipboardFiles();
-    if (!sources.length) {
-      new Notice('⚠️ 系统剪贴板里没有文件\n（仅支持在资源管理器里 Ctrl+C 复制的文件；纯文本/图片内容读不到）', 8000);
-      return;
-    }
-    let ok = 0;
-    for (const src of sources) {
-      try {
-        const dest = safeDestPath(src, destDir); // 重名自动加 (1)
-        if (statSync(src).isDirectory()) { await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest)); }
-        else { await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); }); }
-        ok++;
-      } catch (e) {
-        new Notice(`❌ 粘贴失败: ${basename(src)} - ${e.message}`);
-      }
-    }
-    new Notice(`📋 已从系统剪贴板粘贴 ${ok} 项到 ${basename(destDir)}`);
-    this.render();
-  }
-
-  /* =============================================================== */
-  /*  压缩/解压                                                      */
-  /* =============================================================== */
-  async compressToZip(targets) {
-    if (targets.length === 0) return;
-    let zipName = targets.length === 1 ? basename(targets[0]) + '.zip' : 'archive_' + Date.now() + '.zip';
-    const zipPath = join(this.currentPath, zipName);
-    try {
-      // 有 7-Zip 时优先使用（兼容性更好，支持 Deflate64/BZip2/LZMA 等算法）
-      if (is7zInstalled()) {
-        await compressWith7z(targets, zipPath, 'zip');
-        new Notice(`🗜️ 压缩完成: ${zipName}`);
-        this.render();
-        return;
-      }
-      // 无 7-Zip 时使用 PowerShell
-      // 注意：PowerShell 5.1 的 Compress-Archive -Path 只接受文件，不支持目录
-      // 当目标包含文件夹时，需先将所有内容复制到临时目录再压缩
-      const escapedZipPath = zipPath.replace(/'/g, "''");
-      const pathsArray = targets.map(p => `'${p.replace(/'/g, "''")}'`).join(',');
-      const psScript = `
-        $sources = @(${pathsArray});
-        $dest = '${escapedZipPath}';
-        # 检查是否有目录
-        $hasDir = $false;
-        foreach ($src in $sources) {
-          if (Test-Path $src -PathType Container) { $hasDir = $true; break; }
-        }
-        if ($hasDir) {
-          # 有目录：先将所有源复制到临时目录，再压缩临时目录内容
-          $tempDir = Join-Path $env:TEMP ('de_zip_' + [System.Guid]::NewGuid().ToString('N'));
-          New-Item -ItemType Directory -Path $tempDir -Force | Out-Null;
-          try {
-            foreach ($src in $sources) {
-              $name = Split-Path $src -Leaf;
-              Copy-Item -Path $src -Destination (Join-Path $tempDir $name) -Recurse -Force;
-            }
-            Get-ChildItem -Path $tempDir | Compress-Archive -DestinationPath $dest -Force;
-          } finally {
-            Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue;
-          }
-        } else {
-          # 纯文件：直接压缩
-          Compress-Archive -Path $sources -DestinationPath $dest -Force;
-        }
-        Write-Output 'ok';
-      `;
-      const result = await runPowershell(psScript);
-      if (result === 'ok') { new Notice(`🗜️ 压缩完成: ${zipName}`); this.render(); }
-      else { new Notice(`❌ 压缩失败`); }
-    } catch (e) { new Notice(`❌ 压缩失败: ${e.message}`); }
-  }
-
-  async compressTo7z(targets) {
-    if (!is7zInstalled()) { new Notice('⚠️ 请先安装 7-Zip'); return; }
-    const name = targets.length === 1 ? basename(targets[0]) : 'archive_' + Date.now();
-    const archivePath = join(this.currentPath, name + '.7z');
-    try {
-      await compressWith7z(targets, archivePath, '7z');
-      new Notice(`🗜️ 7z 压缩完成: ${name}.7z`);
-      this.render();
-    } catch (e) { new Notice(`❌ 7z 压缩失败: ${e.message}`); }
-  }
-
-  async compressToRar(targets) {
-    if (!is7zInstalled()) { new Notice('⚠️ 请先安装 7-Zip'); return; }
-    const name = targets.length === 1 ? basename(targets[0]) : 'archive_' + Date.now();
-    const archivePath = join(this.currentPath, name + '.rar');
-    try {
-      await compressWith7z(targets, archivePath, 'rar');
-      new Notice(`🗜️ RAR 压缩完成: ${name}.rar`);
-      this.render();
-    } catch (e) { new Notice(`❌ RAR 压缩失败: ${e.message}`); }
-  }
-
-  async extractArchive(entry) {
-    const ext = extname(entry.name).toLowerCase();
-    const nameNoExt = basename(entry.name, ext);
-    const outDir = join(this.currentPath, nameNoExt);
-
-    // 支持的格式
-    const supportedFormats = ['.zip', '.7z', '.rar', '.tar', '.gz', '.bz2', '.xz', '.tgz'];
-
-    if (!supportedFormats.includes(ext)) {
-      new Notice(`⚠️ 不支持的压缩格式: ${ext}`);
-      return;
-    }
-
-    try {
-      // 方案一：7-Zip（兼容性最好，支持几乎所有格式和压缩算法）
-      if (is7zInstalled()) {
-        await extractWith7z(entry.path, outDir);
-        new Notice(`📂 已解压到: ${nameNoExt}`);
-        this.render();
-        return;
-      }
-
-      // 以下方案仅适用于 .zip
-      if (ext !== '.zip') {
-        new Notice('⚠️ 请先安装 7-Zip 以解压此格式');
-        return;
-      }
-
-      // 方案二：Windows tar 命令（Windows 10 17063+，比 Expand-Archive 更可靠）
-      try {
-        if (!existsSync(outDir)) mkdirSync(outDir, { recursive: true });
-        await extractWithTar(entry.path, outDir);
-        new Notice(`📂 已解压到: ${nameNoExt}`);
-        this.render();
-        return;
-      } catch (tarErr) {
-        // tar 不可用时降级到 PowerShell
-      }
-
-      // 方案三：PowerShell Expand-Archive（局限性最大，作为最后手段）
-      await extractWithPowerShell(entry.path, outDir);
-      new Notice(`📂 已解压到: ${nameNoExt}`);
-      this.render();
-    } catch (e) {
-      new Notice(`❌ 解压失败: ${e.message}`);
-    }
-  }
-
-  /** 解析从插件外部（资源管理器/微信等）拖入的文件路径 */
-  getExternalDropPaths(e) {
-    const items = [];
-    const dt = e.dataTransfer;
-    if (!dt) return items;
-    // ① Electron: dataTransfer.files 里的 File（files 偶发为空时退回 items，见 electron#41977）
-    const fileList = (dt.files && dt.files.length)
-      ? Array.from(dt.files)
-      : (dt.items ? Array.from(dt.items).filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean) : []);
-    for (const f of fileList) {
-      let p = f.path; // 旧版 Electron 直接暴露 File.path
-      if (!p) {
-        // Electron >=32 移除 File.path，改用 webUtils.getPathForFile
-        try {
-          const { webUtils } = require('electron');
-          if (webUtils && webUtils.getPathForFile) p = webUtils.getPathForFile(f);
-        } catch (_) {}
-      }
-      // 微信等虚拟文件：实际路径是缓存目录里的乱码/临时名，
-      // File.name 才是聊天里显示的原名 → 记录原名，落盘时恢复
-      const name = p && f.name && f.name !== basename(p) ? f.name : null;
-      // ② 完全拿不到本地路径（虚拟文件 / 沙箱裁剪）：带上 File 本体，落盘时按字节流写入
-      items.push({ src: p || null, name: name || f.name || null, file: p ? null : f });
-    }
-    if (items.length) return items;
-    // ③ 兜底: text/uri-list（file:// 协议的 URL）
-    const uriList = dt.getData ? dt.getData('text/uri-list') : '';
-    for (const line of uriList.split('\n')) {
-      const m = line.trim().match(/^file:\/\/(.+)$/i);
-      if (m) {
-        let p2 = m[1];
-        try { p2 = decodeURIComponent(m[1]); } catch (_) { /* 路径含裸 % 时保留原文，避免 URIError 让整个 drop 静默失效 */ }
-        items.push({ src: p2, name: null, file: null });
-      }
-    }
-    // ④ 什么都没解析出来：把 dataTransfer 里的真实格式打出来，便于定位（微信/Outlook 这类
-    //    虚拟文件拖拽是 Windows OLE 层的兼容问题，浏览器侧拿不到数据时只能看到这个日志）
-    if (!items.length && (!this._dragSourcePaths || this._dragSourcePaths.size === 0)) {
-      const types = dt.types ? Array.from(dt.types).join(', ') : '(无)';
-      console.warn('[drive-opener] 未能从拖放数据中解析出文件',
-        { types, files: dt.files ? dt.files.length : 0, items: dt.items ? dt.items.length : 0 });
-      new Notice(`⚠️ 未能识别拖入的内容\n浏览器收到的格式: ${types}`, 10000);
-    }
-    return items;
-  }
-
-  /** 拖放文件到目标目录（移动或复制） */
-  async dropFilesInto(targetDir, isCopy = false, externalItems = null) {
-    this.containerEl.classList.remove('de-drop-active'); // 清掉拖入高亮（item/list 的处理函数不会走到容器层清理）
-    let sources = this._dragSourcePaths;
-    // 外部应用（资源管理器/微信等）拖入：_dragSourcePaths 为空，改用 dataTransfer 解析出的路径
-    const extNameMap = new Map(); // src → 原始显示名（微信虚拟文件的乱码路径用原名落盘）
-    // 注意：插件内部拖拽时，Chromium 也会从 text/uri-list 生成 dataTransfer.files，
-    // 导致 getExternalDropPaths 返回路径。因此只有本插件不是拖拽源时才判定为"外部拖入"，
-    // 否则内部拖动会被误判成复制而非移动。
-    const isExternalDrop = (!sources || sources.size === 0) && externalItems && externalItems.length > 0;
-    const virtualFiles = []; // 无本地路径、只能按字节流落盘的拖入项（虚拟文件）
-    if (isExternalDrop) {
-      sources = new Set();
-      for (const it of externalItems) {
-        if (it.src) {
-          sources.add(it.src);
-          if (it.name) extNameMap.set(it.src, it.name);
-        } else if (it.file) {
-          virtualFiles.push(it);
-        }
-      }
-    }
-    if ((!sources || sources.size === 0) && virtualFiles.length === 0) {
-      new Notice('⚠️ 没有可拖放的文件');
-      return;
-    }
-    // 外部拖入（微信等虚拟文件）强制复制，不移动来源应用的缓存文件；Ctrl 拖拽同样复制
-    const doCopy = isCopy || isExternalDrop;
-    const normDirOf = (p) => dirname(p).replace(/\\/g, '/').toLowerCase();
-    // 过滤：① 目标在源内部（含自身）→ 复制完再删源会把副本一起删掉，禁止
-    //       ② 移动语义下源已在目标目录内 → 空操作（否则被 safeDestPath 改名成 "xxx (1)"）
-    const valid = [...sources].filter(p => {
-      if (isPathInside(targetDir, p)) return false;
-      if (!doCopy && normDirOf(p) === targetDir.replace(/\\/g, '/').toLowerCase()) return false;
-      return true;
-    });
-    if (valid.length === 0 && virtualFiles.length === 0) {
-      new Notice(sources.size > 0 ? '⚠️ 不能移动到自身或其子目录（或文件已在目标目录中）' : '⚠️ 没有可拖放的文件');
-      return;
-    }
-    let success = 0;
-    for (const src of valid) {
-      try {
-        // 微信等虚拟文件：缓存路径是乱码名，用原始显示名生成目标路径（重名自动加序号）
-        const dest = extNameMap.has(src)
-          ? safeDestPath(join(targetDir, extNameMap.get(src)), targetDir)
-          : safeDestPath(src, targetDir);
-        if (doCopy) {
-          if (statSync(src).isDirectory()) await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest));
-          else { await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); }); }
-        } else {
-          // 移动：先用 renameSync（同盘符），失败则回退到复制+删除
-          try {
-            renameSync(src, dest);
-          } catch (renameErr) {
-            const isDir = statSync(src).isDirectory();
-            if (isDir) {
-              await copyDirRecursive(src, dest).catch(() => copyDirRecursiveSync(src, dest));
-              const left = removeDirRecursive(src);
-              if (left > 0) throw new Error(`已复制，但源目录还有 ${left} 项未能删除（可能被占用或只读）`);
-            } else {
-              await copyFileAsync(src, dest).catch(() => { copyFileSync(src, dest); });
-              try { unlinkSync(src); } catch (e2) { throw new Error(`已复制到目标，但源未删除：${e2.message}`); }
-            }
-          }
-        }
-        success++;
-      } catch (e) {
-        new Notice(`❌ 操作失败: ${basename(src)}`);
-      }
-    }
-    // 虚拟文件（拿不到本地路径，只有 File 本体）：按字节流直接写入目标目录
-    for (const it of virtualFiles) {
-      try {
-        const buf = Buffer.from(await it.file.arrayBuffer());
-        const fileName = it.name || `拖入文件_${Date.now()}`;
-        const dest = safeDestPath(join(targetDir, fileName), targetDir);
-        writeFileSync(dest, buf);
-        success++;
-      } catch (e) {
-        new Notice(`❌ 保存失败: ${it.name || '未知文件'}`);
-      }
-    }
-    if (success > 0) {
-      new Notice(`${doCopy ? '📋 已复制' : '📂 已移动'} ${success} 项到 ${basename(targetDir)}`);
-      this._dragSourcePaths = null;
-      this.selectedPaths.clear();
-      this.render();
-    }
-  }
-
-  /* =============================================================== */
-  /*  删除                                                           */
-  /* =============================================================== */
-  async deleteToRecycle(entry) {
-    const targets = this.getTargetPaths(entry);
-    const plural = targets.length > 1 ? `这 ${targets.length} 项` : basename(targets[0]);
-
-    // 检查是否有文件位于外部驱动器上（非 C: / D: 盘）
-    const hasExternal = targets.some(p => isExternalDrive(p));
-    if (hasExternal) {
-      // 构造警告信息
-      let msg = '';
-      const externalPaths = targets.filter(p => isExternalDrive(p));
-      const localPaths = targets.filter(p => !isExternalDrive(p));
-      if (externalPaths.length === 1) {
-        const drive = externalPaths[0].slice(0, 2);
-        msg = `「${drive}」是外部驱动器，<b>不支持回收站</b>。<br><br>删除后文件将<b>永久丢失，无法恢复</b>！`;
-      } else {
-        const drives = [...new Set(externalPaths.map(p => p.slice(0, 2)))].join('、');
-        msg = `外部驱动器（${drives}）<b>不支持回收站</b>。<br><br>删除后文件将<b>永久丢失，无法恢复</b>！`;
-      }
-      if (localPaths.length > 0) {
-        msg += `<br><br>C: / D: 盘上的文件仍将正常移入回收站。`;
-      }
-      msg += `<br><br>是否确认永久删除选中的文件？`;
-
-      // 弹窗二次确认
-      const confirmed = await new Promise((resolve) => {
-        new ConfirmDeleteModal(this.app, msg, resolve).open();
-      });
-      if (!confirmed) { new Notice('已取消删除'); return; }
-    }
-
-    new Notice(`🗑️ 正在将 ${plural} 移入回收站...`);
-    let success = 0;
-    for (const p of targets) {
-      try {
-        const isDir = statSync(p).isDirectory();
-        // PowerShell 单引号字符串里反斜杠不是转义符：只把 ' 翻倍即可。
-        // （旧实现把反斜杠也翻倍，本地路径靠 Win32 折叠分隔符侥幸能跑，UNC \\server\share 必失败）
-        const psPath = p.replace(/'/g, "''");
-        const script = isDir
-          ? `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('${psPath}', 'OnlyErrorDialogs', 'SendToRecycleBin');`
-          : `Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteFile('${psPath}', 'OnlyErrorDialogs', 'SendToRecycleBin');`;
-        await runPowershell(script);
-        success++;
-      } catch (e) { new Notice(`❌ 删除失败: ${basename(p)}`); }
-    }
-    new Notice(`🗑️ 已将 ${success} 项移入回收站`);
-    this.selectedPaths.clear();
-    this.previewFilePath = null;
-    this.render();
-  }
-
-  /* =============================================================== */
-  /*  重命名                                                         */
-  /* =============================================================== */
-  renameItem(entry) {
-    new RenameModal(this.app, entry.name, entry.path, this.currentPath, (newPath) => {
-      this.selectedPaths.clear();
-      this.selectedPaths.add(newPath);
-      this.render();
-    }).open();
   }
 
   /* =============================================================== */
   /*  插入引用                                                       */
   /* =============================================================== */
-  /** 取一个可写入的 Markdown 视图：优先当前激活的，其次任一打开的笔记
-   *  （右键菜单是在 DO 视图里触发的，它自己才是 active view，getActiveViewOfType 常常返回 null） */
+  /** 取一个可写入的 Markdown 视图：右键菜单在 DO 视图里触发，它自己才是 active view */
   getMarkdownView() {
     const active = this.app.workspace.getActiveViewOfType(MarkdownView);
     if (active && active.editor) return active;
@@ -2870,78 +3007,51 @@ class DriveExplorerView extends ItemView {
 
   insertFileRef(entry) {
     const mdView = this.getMarkdownView();
-    if (!mdView) { new Notice('⚠️ 请先打开一个笔记文件'); return; }
+    if (!mdView) { new Notice('请先打开一个笔记文件'); return; }
     // 文件名转义 + 路径 URL 编码（文件名含空格/#/括号时裸链接会失效）
-    const link = `[${escapeMd(entry.name)}](file:///${encodeURI(entry.path.replace(/\\/g, '/'))})`;
-    mdView.editor.replaceSelection(link);
-    new Notice('✅ 已插入文件引用');
+    mdView.editor.replaceSelection(`[${escapeMd(entry.name)}](${fileUrl(entry.path)})`);
+    new Notice('已插入文件引用');
   }
 
   insertFolderIndex(entry) {
     const mdView = this.getMarkdownView();
-    if (!mdView) { new Notice('⚠️ 请先打开一个笔记文件'); return; }
+    if (!mdView) { new Notice('请先打开一个笔记文件'); return; }
     let names;
     try { names = readdirSync(entry.path, { encoding: 'utf8' }); }
-    catch { new Notice('❌ 读取文件夹失败'); return; }
+    catch (_) { new Notice('读取文件夹失败'); return; }
     const items = names.map(n => {
-      try { return { name: n, isDir: statSync(join(entry.path, n)).isDirectory() }; }
-      catch { return null; }
-    }).filter(Boolean).sort((a, b) => {
-      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
-      return a.name.localeCompare(b.name, 'zh-CN');
-    });
-    // 文件名统一转义：旧实现用 `反引号` 包裹，文件名里若含反引号会提前闭合，
-    // 含 <xxx> 时在阅读视图里还会被当行内 HTML 渲染
+      try { return { name: n, isDir: statSync(join(entry.path, n)).isDirectory() }; } catch (_) { return null; }
+    }).filter(Boolean).sort((a, b) => (a.isDir !== b.isDir ? (a.isDir ? -1 : 1) : collator.compare(a.name, b.name)));
+    // 文件名统一转义：反引号包裹时文件名含反引号会提前闭合，含 <xxx> 会被当行内 HTML
     let content = `### 📁 ${escapeMd(entry.name)}\n\n`;
     for (const it of items) content += `- ${it.isDir ? '📁' : '📄'} ${escapeMd(it.name)}\n`;
     mdView.editor.replaceSelection(content);
-    new Notice('✅ 已插入文件夹索引');
-  }
-
-    copyText(text) {
-    navigator.clipboard.writeText(text)
-      .then(() => new Notice('📋 已复制到剪贴板'))
-      .catch(() => {
-        const ta = document.createElement('textarea');
-        ta.value = text;
-        document.body.appendChild(ta);
-        ta.select();
-        document.execCommand('copy');
-        document.body.removeChild(ta);
-        new Notice('📋 已复制到剪贴板');
-      });
+    new Notice('已插入文件夹索引');
   }
 }
 
-/* =============================================================== */
-/*   工具：格式化文件大小                                           */
-/* =============================================================== */
-function formatSize(bytes) {
-  if (bytes === 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
-  const k = 1024;
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + units[i];
+/** 把 SVG 字符串变成可插入的节点 */
+function createFragment(svg) {
+  const t = document.createElement('template');
+  t.innerHTML = svg;
+  return t.content.firstChild || document.createElement('span');
 }
 
 /* ===================================================================
-   插件主入口
+   ⑤ 插件入口与样式
    =================================================================== */
 module.exports = class DriveOpenerPlugin extends Plugin {
   async onload() {
     this.injectStyles();
-
     this.registerView(VIEW_TYPE, (leaf) => new DriveExplorerView(leaf));
-
-    this.addRibbonIcon('folder', '文件浏览器', () => {
-      this.openNewTab();
-    });
-
+    this.addRibbonIcon('folder', '文件浏览器', () => this.openNewTab());
     this.addCommand({
       id: 'open-drive-explorer',
       name: '打开文件浏览器',
       callback: () => this.openNewTab(),
     });
+    // 7-Zip 是否在 PATH 里：布局就绪后后台探测一次（纯异步，不阻塞启动，也不在右键菜单里同步探测）
+    this.app.workspace.onLayoutReady(() => { probe7zAsync(); });
   }
 
   async openNewTab() {
@@ -2951,69 +3061,357 @@ module.exports = class DriveOpenerPlugin extends Plugin {
   }
 
   onunload() {
-    // 禁用/重载插件时清理：残留的 explorer 标签 + 注入的样式表（旧实现两者都会留下）
+    // 禁用/重载插件时清理：残留的 explorer 标签 + 注入的样式表 + 常驻 PowerShell 桥
     this.app.workspace.detachLeavesOfType(VIEW_TYPE);
-    document.getElementById('drive-opener-style')?.remove();
+    const style = document.getElementById('drive-opener-style');
+    if (style) style.remove();
+    stopBridge();
   }
 
   injectStyles() {
-    document.getElementById('drive-opener-style')?.remove(); // 幂等：每次 onload 重新注入且不叠加
+    const old = document.getElementById('drive-opener-style');
+    if (old) old.remove(); // 幂等：每次 onload 重新注入且不叠加
     const style = document.createElement('style');
     style.id = 'drive-opener-style';
-    style.textContent = `
-      .de-header { padding: 12px 16px 8px; border-bottom: 1px solid var(--background-modifier-border); }
-      .de-nav-row { display: flex; gap: 6px; margin-bottom: 8px; align-items: center; }
-      .de-nav-btn { background: none; border: 1px solid var(--background-modifier-border); border-radius: 4px; padding: 2px 8px; cursor: pointer; font-size: 13px; color: var(--text-muted); }
-      .de-nav-btn:disabled { opacity: 0.35; cursor: default; }
-      .de-nav-btn:hover:not(:disabled) { background: var(--background-modifier-hover); color: var(--text-normal); }
-      .de-path { font-family: var(--font-monospace); font-size: 13px; color: var(--text-accent); padding: 4px 0; word-break: break-all; }
-      .de-refresh { background: none; border: 1px solid var(--background-modifier-border); border-radius: 4px; padding: 2px 10px; cursor: pointer; font-size: 12px; color: var(--text-muted); margin-top: 6px; }
-      .de-refresh:hover { background: var(--background-modifier-hover); }
-      .de-sel-info { display: inline-block; margin-left: 8px; font-size: 12px; color: var(--text-accent); }
-      .de-list { padding: 4px 0; overflow-y: auto; }
-      .de-item { display: flex; align-items: center; gap: 8px; padding: 5px 16px; cursor: pointer; border-radius: 3px; user-select: none; }
-      .de-item:hover { background: var(--background-modifier-hover); }
-      .de-item.selected {
-        background: linear-gradient(135deg, rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.20) 0%, rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.08) 40%, rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.15) 100%) !important;
-        color: var(--text-normal);
-        box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.10), 0 0 0 1px rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.18);
-        border-radius: 8px;
-        transition: background 0.15s ease, box-shadow 0.15s ease;
-      }
-      .de-item.de-dragging { opacity: 0.5; }
-      .de-item.de-drag-over { outline: 2px solid var(--interactive-accent); outline-offset: -2px; background: var(--background-modifier-hover); }
-      /* 外部文件拖入：整块列表区高亮 + 提示（拖放目标 = 当前文件夹） */
-      .de-drop-active .de-list-container { outline: 2px dashed var(--interactive-accent); outline-offset: -4px; }
-      .de-drop-active .de-list-container::after {
-        content: '📥 松开：复制到当前文件夹';
-        position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
-        padding: 8px 16px; border-radius: 6px;
-        background: var(--background-primary); border: 1px solid var(--interactive-accent);
-        color: var(--text-accent); font-size: 13px; pointer-events: none; opacity: 0.95;
-      }
-      .de-item.band-hover { background: rgba(var(--interactive-accent-rgb, 88, 120, 228), 0.25) !important; }
-      .de-icon { font-size: 16px; line-height: 1; flex-shrink: 0; width: 22px; text-align: center; }
-      .de-thumb { width: 32px; height: 32px; object-fit: cover; border-radius: 3px; flex-shrink: 0; }
-      .de-name { font-size: 14px; color: var(--text-normal); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
-      .de-msg { padding: 24px 16px; color: var(--text-muted); text-align: center; font-size: 14px; }
-      .de-err { color: var(--text-error); }
-      .de-wps-modal h2 { margin: 0 0 8px; }
-      .de-wps-modal h3 { margin: 12px 0 4px; font-size: 15px; }
-      .de-wps-hint { color: var(--text-muted); font-size: 13px; }
-      .de-wps-warn { color: var(--text-warning); font-size: 13px; background: var(--background-modifier-error-rgb); padding: 8px 12px; border-radius: 4px; }
-      .de-drive-card { padding: 16px; border: 1px solid var(--background-modifier-border); border-radius: 8px; cursor: pointer; transition: all 0.15s; }
-      .de-drive-card:hover { border-color: var(--text-accent); background: var(--background-modifier-hover); }
-      .de-header-actions { display: flex; gap: 6px; margin-top: 6px; flex-wrap: wrap; }
-      .de-search-input { padding: 4px 8px; border: 1px solid var(--background-modifier-border); border-radius: 4px; font-size: 12px; background: var(--background-primary); color: var(--text-normal); }
-      .de-main-area { display: flex; height: calc(100% - 130px); }
-      .de-list-container { position: relative; flex: 1; overflow: auto; }
-      .de-preview-panel { width: 300px; min-width: 200px; border-left: 1px solid var(--background-modifier-border); padding: 8px; overflow: auto; font-size: 13px; }
-      .de-preset-row button:hover { background: var(--background-modifier-hover); }
-      @keyframes de-slide-in-right { from { transform: translateX(28px); opacity: 0.3; } to { transform: translateX(0); opacity: 1; } }
-      @keyframes de-slide-in-left { from { transform: translateX(-28px); opacity: 0.3; } to { transform: translateX(0); opacity: 1; } }
-      .de-slide-right { animation: de-slide-in-right 180ms cubic-bezier(0.15, 0.85, 0.35, 1); }
-      .de-slide-left { animation: de-slide-in-left 180ms cubic-bezier(0.15, 0.85, 0.35, 1); }
-    `;
+    style.textContent = CSS;
     document.head.appendChild(style);
   }
 };
+
+const CSS = `
+/* ---------- 设计变量（macOS 风格：系统蓝强调色 + 半透明材质 + 圆角） ---------- */
+.drive-explorer-view { outline: none; }
+.drive-explorer-view .view-content { padding: 0; overflow: hidden; }
+.de-root {
+  --de-accent: #0A84FF;
+  --de-accent-soft: color-mix(in srgb, var(--de-accent) 14%, transparent);
+  --de-fill: color-mix(in srgb, var(--text-normal) 6%, transparent);
+  --de-fill-strong: color-mix(in srgb, var(--text-normal) 10%, transparent);
+  --de-hairline: var(--background-modifier-border);
+  --de-bar: color-mix(in srgb, var(--background-secondary) 62%, var(--background-primary));
+  --de-icon-page: #fff;
+  --de-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
+  display: flex; flex-direction: column; height: 100%; min-height: 0;
+  font-family: var(--de-font); font-size: 13px; color: var(--text-normal);
+  background: var(--background-primary);
+}
+.theme-light .de-root { --de-accent: #007AFF; }
+
+/* ---------- 工具栏 ---------- */
+.de-toolbar {
+  display: flex; align-items: center; gap: 8px; flex-shrink: 0;
+  height: 44px; padding: 0 10px;
+  background: var(--de-bar);
+  border-bottom: 1px solid var(--de-hairline);
+}
+.de-seg {
+  display: flex; align-items: center; gap: 1px; flex-shrink: 0;
+  padding: 2px; border-radius: 8px; background: var(--de-fill);
+}
+.de-seg-div { width: 1px; height: 16px; margin: 0 3px; background: var(--de-hairline); }
+.de-icon-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 28px; height: 26px; padding: 0; border: none; border-radius: 6px;
+  background: transparent; color: var(--text-muted); cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+.de-icon-btn svg { width: 16px; height: 16px; }
+.de-icon-btn:hover:not(:disabled) { background: var(--de-fill-strong); color: var(--text-normal); }
+.de-icon-btn:disabled { opacity: 0.32; cursor: default; }
+.de-icon-btn.is-on { background: var(--background-primary); color: var(--text-normal); box-shadow: 0 1px 2px rgba(0,0,0,0.14); }
+
+.de-breadcrumb {
+  flex: 1; min-width: 0; height: 28px;
+  display: flex; align-items: center; gap: 1px;
+  padding: 0 6px; border-radius: 8px; background: var(--de-fill);
+  overflow: hidden;
+}
+.de-crumb {
+  display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0;
+  max-width: 240px; height: 22px; padding: 0 7px;
+  border: none; border-radius: 6px; background: transparent;
+  font-family: inherit; font-size: 13px; color: var(--text-muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: default;
+  transition: background 120ms ease;
+}
+.de-crumb > span:last-child { overflow: hidden; text-overflow: ellipsis; }
+.de-crumb:hover { background: var(--de-fill-strong); color: var(--text-normal); }
+.de-crumb.is-current { color: var(--text-normal); font-weight: 500; }
+.de-crumb-icon { display: inline-flex; }
+.de-crumb-icon svg { width: 14px; height: 14px; }
+.de-crumb-sep { display: inline-flex; color: var(--text-faint); flex-shrink: 0; }
+.de-crumb-sep svg { width: 12px; height: 12px; }
+.de-crumb.de-drag-over, .de-side-item.de-drag-over, .de-item.is-dir.de-drag-over {
+  background: var(--de-accent); color: #fff;
+}
+.de-path-input {
+  flex: 1; min-width: 0; height: 24px; padding: 0 6px;
+  border: none; outline: none; background: transparent;
+  font-family: var(--font-monospace); font-size: 12.5px; color: var(--text-normal);
+}
+
+.de-search {
+  display: flex; align-items: center; gap: 4px; flex-shrink: 0;
+  width: 180px; height: 28px; padding: 0 4px 0 8px;
+  border-radius: 8px; background: var(--de-fill);
+  transition: background 120ms ease, box-shadow 120ms ease;
+}
+.de-search:focus-within { background: var(--background-primary); box-shadow: 0 0 0 3px var(--de-accent-soft); }
+.de-search.is-active { background: var(--de-accent-soft); }
+.de-search-icon { display: inline-flex; color: var(--text-faint); }
+.de-search-icon svg { width: 14px; height: 14px; }
+.de-search-input {
+  flex: 1; min-width: 0; height: 24px; padding: 0;
+  border: none; outline: none; background: transparent;
+  font-family: inherit; font-size: 13px; color: var(--text-normal);
+}
+.de-search-input::placeholder { color: var(--text-faint); }
+.de-search-clear { width: 18px; height: 18px; border-radius: 50%; }
+.de-search-clear svg { width: 12px; height: 12px; }
+
+/* ---------- 主体：侧边栏 + 列表 + 预览 ---------- */
+.de-body { flex: 1; min-height: 0; display: flex; }
+.de-sidebar {
+  width: 196px; flex-shrink: 0; overflow-y: auto;
+  padding: 6px 8px 16px;
+  background: var(--de-bar);
+  border-right: 1px solid var(--de-hairline);
+}
+.de-side-title {
+  padding: 12px 8px 4px; font-size: 11px; font-weight: 600;
+  color: var(--text-faint); letter-spacing: 0.02em;
+}
+.de-side-item {
+  display: flex; align-items: center; gap: 8px;
+  padding: 6px 8px; border-radius: 7px; cursor: default;
+  color: var(--text-muted); transition: background 120ms ease;
+}
+.de-side-item:hover { background: var(--de-fill); color: var(--text-normal); }
+.de-side-item.is-active { background: var(--de-accent-soft); color: var(--text-normal); }
+.de-side-icon { display: inline-flex; flex-shrink: 0; color: var(--de-accent); }
+.de-side-icon svg { width: 16px; height: 16px; }
+.de-side-col { flex: 1; min-width: 0; }
+.de-side-name { flex: 1; min-width: 0; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.de-side-sub { font-size: 11px; color: var(--text-faint); }
+.de-usage { height: 3px; margin: 4px 0 2px; border-radius: 2px; background: var(--de-fill-strong); overflow: hidden; }
+.de-usage-bar { height: 100%; border-radius: 2px; background: var(--de-accent); }
+
+.de-main { flex: 1; min-width: 0; display: flex; position: relative; }
+.de-main.is-home { display: block; overflow: auto; }
+.de-list-wrap {
+  flex: 1; min-width: 0; overflow: auto; position: relative;
+  container-type: inline-size; /* 列表变窄时按容器宽度逐列隐藏（名称列永远保留） */
+  /* 底部留白：列表再满也有一条空白可以按下鼠标起框选（框选的前置条件） */
+  padding-bottom: 100px;
+  animation: de-fade 140ms ease;
+}
+@keyframes de-fade { from { opacity: 0.35; } to { opacity: 1; } }
+
+/* ---------- 列表视图 ---------- */
+.de-colhead {
+  position: sticky; top: 0; z-index: 2;
+  display: flex; align-items: center; height: 26px; padding: 0 20px;
+  font-size: 11.5px; color: var(--text-faint);
+  background: var(--background-primary);
+  border-bottom: 1px solid var(--de-hairline);
+  user-select: none;
+}
+.de-colhead .de-col { cursor: pointer; }
+.de-colhead .de-col:hover { color: var(--text-normal); }
+.de-colhead .de-col.is-sorted { color: var(--text-normal); font-weight: 500; }
+.de-sort-arrow { display: inline-flex; opacity: 0.7; }
+.de-sort-arrow svg { width: 12px; height: 12px; }
+.de-col { display: flex; align-items: center; gap: 4px; flex-shrink: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.de-col-name { flex: 1; min-width: 0; padding-right: 12px; }
+.de-col-date { width: 150px; }
+.de-col-size { width: 108px; justify-content: flex-end; padding-right: 18px; }
+.de-col-kind { width: 136px; }
+@container (max-width: 760px) { .de-col-kind { display: none; } }
+@container (max-width: 540px) { .de-col-date { display: none; } }
+@container (max-width: 430px) { .de-col-size { display: none; } }
+
+.de-list.is-rows { padding: 4px 8px; }
+.de-list.is-rows .de-item {
+  display: flex; align-items: center; height: 28px; padding: 0 12px;
+  border-radius: 6px; cursor: default; user-select: none;
+}
+.de-list.is-rows .de-item:nth-child(even) { background: color-mix(in srgb, var(--text-normal) 1.6%, transparent); }
+.de-list.is-rows .de-item:hover { background: var(--de-fill-strong); }
+.de-icon-wrap {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 20px; height: 20px; margin-right: 8px; flex-shrink: 0;
+}
+.de-ficon { width: 18px; height: 18px; display: block; }
+.de-thumb { width: 20px; height: 20px; object-fit: cover; border-radius: 3px; display: block; }
+.de-name { flex: 1; min-width: 0; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.de-list.is-rows .de-col { color: var(--text-muted); font-size: 12.5px; }
+
+.de-item.selected { background: var(--de-accent) !important; color: #fff; }
+.de-item.selected .de-col, .de-item.selected .de-name { color: #fff; }
+/* 窗口失焦时选中态变灰（与 macOS 一致） */
+/* 窗口失焦时选中态变灰（与 macOS 一致）。注意焦点在 containerEl（.drive-explorer-view）上，
+   它是 .de-root 的祖先而不是后代，所以 :focus-within 必须写在容器上，写在 .de-root 上永远不匹配 */
+.drive-explorer-view:not(:focus-within) .de-item.selected { background: var(--de-fill-strong) !important; color: var(--text-normal); }
+.drive-explorer-view:not(:focus-within) .de-item.selected .de-col,
+.drive-explorer-view:not(:focus-within) .de-item.selected .de-name { color: inherit; }
+.de-item.de-dragging { opacity: 0.45; }
+.de-item.band-hover { background: color-mix(in srgb, var(--de-accent) 20%, transparent) !important; }
+.de-band-rect {
+  position: absolute; left: 0; width: 100%; z-index: 1; pointer-events: none;
+  background: color-mix(in srgb, var(--de-accent) 10%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--de-accent) 50%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--de-accent) 50%, transparent);
+}
+.de-rename-input {
+  flex: 1; min-width: 0; height: 22px; padding: 0 6px;
+  border: 1.5px solid var(--de-accent); border-radius: 5px; outline: none;
+  background: var(--background-primary); color: var(--text-normal);
+  font-family: inherit; font-size: 13px;
+}
+
+/* ---------- 图标视图 ---------- */
+.de-list.is-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(108px, 1fr));
+  gap: 6px; padding: 12px;
+}
+.de-list.is-grid .de-item {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  height: 108px; padding: 12px 6px 8px; border-radius: 8px;
+  text-align: center; cursor: default; user-select: none;
+}
+.de-list.is-grid .de-item:hover { background: var(--de-fill-strong); }
+.de-list.is-grid .de-icon-wrap { width: 48px; height: 48px; margin: 0; }
+.de-list.is-grid .de-ficon { width: 44px; height: 44px; }
+.de-list.is-grid .de-thumb { width: 48px; height: 48px; border-radius: 6px; }
+.de-list.is-grid .de-name {
+  max-height: 2.7em; font-size: 12px; line-height: 1.35;
+  white-space: normal; word-break: normal; overflow-wrap: anywhere;
+  display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+}
+.de-list.is-grid .de-col { display: none; }
+.de-list.is-grid .de-rename-input { width: 100%; text-align: center; font-size: 12px; }
+
+.de-empty { padding: 56px 16px; text-align: center; color: var(--text-faint); font-size: 13px; }
+.de-note { padding: 6px 20px; font-size: 12px; color: var(--text-faint); }
+.de-err { color: var(--text-error); }
+.de-warn { color: var(--text-warning); font-size: 13px; margin: 0 0 10px; }
+
+/* ---------- 外部拖入提示 ---------- */
+.de-drop-active .de-list-wrap { outline: 2px dashed var(--de-accent); outline-offset: -4px; }
+.de-drop-active .de-main:not(.is-home)::after {
+  content: '松开以复制到当前文件夹';
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 5;
+  padding: 8px 16px; border-radius: 999px;
+  background: var(--de-accent); color: #fff; font-size: 13px;
+  pointer-events: none; box-shadow: 0 6px 20px rgba(0,0,0,0.18);
+}
+
+/* ---------- 预览面板 ---------- */
+.de-preview {
+  width: 264px; flex-shrink: 0; overflow: auto;
+  padding: 18px 16px; border-left: 1px solid var(--de-hairline);
+  background: color-mix(in srgb, var(--background-secondary) 40%, var(--background-primary));
+}
+.de-preview-hero { display: flex; align-items: center; justify-content: center; height: 112px; margin-bottom: 12px; }
+.de-preview-hero .de-ficon { width: 72px; height: 72px; }
+.de-preview-hero img { max-width: 100%; max-height: 112px; object-fit: contain; border-radius: 6px; }
+.de-preview-name { font-size: 14px; font-weight: 600; text-align: center; word-break: break-all; }
+.de-preview-kind { margin: 2px 0 14px; font-size: 12px; text-align: center; color: var(--text-muted); }
+.de-facts { display: flex; flex-direction: column; gap: 7px; }
+.de-fact { display: flex; gap: 10px; font-size: 12px; }
+.de-fact-k { width: 56px; flex-shrink: 0; color: var(--text-faint); }
+.de-fact-v { flex: 1; min-width: 0; word-break: break-all; }
+.de-preview .de-preview-text {
+  margin: 14px 0 0; padding: 8px 10px; max-height: 220px; overflow: auto;
+  font-family: var(--font-monospace); font-size: 11px; line-height: 1.5;
+  white-space: pre-wrap; word-break: break-all;
+  background: var(--de-fill); border-radius: 6px;
+}
+
+/* ---------- 状态栏 ---------- */
+.de-status {
+  display: flex; align-items: center; gap: 16px; flex-shrink: 0;
+  height: 24px; padding: 0 12px;
+  font-size: 11.5px; color: var(--text-faint);
+  background: var(--de-bar); border-top: 1px solid var(--de-hairline);
+}
+
+/* ---------- 此电脑 ---------- */
+.de-home { padding: 28px 32px 40px; max-width: 960px; }
+.de-home-title { margin: 0 0 16px; font-size: 22px; font-weight: 600; letter-spacing: -0.01em; }
+.de-path-row { display: flex; gap: 8px; margin-bottom: 24px; }
+.de-path-row .de-path-input {
+  flex: 1; height: 32px; padding: 0 12px;
+  border: 1px solid var(--de-hairline); border-radius: 8px;
+  background: var(--background-primary); font-family: var(--de-font); font-size: 13px;
+}
+.de-path-row .de-path-input:focus { outline: none; border-color: var(--de-accent); box-shadow: 0 0 0 3px var(--de-accent-soft); }
+.de-drive-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 12px; }
+.de-drive-card {
+  display: flex; align-items: center; gap: 12px; padding: 14px;
+  border-radius: 12px; background: var(--de-fill); cursor: pointer;
+  transition: background 120ms ease, transform 120ms ease;
+}
+.de-drive-card:hover { background: var(--de-fill-strong); transform: translateY(-1px); }
+.de-drive-icon {
+  display: flex; align-items: center; justify-content: center;
+  width: 40px; height: 40px; flex-shrink: 0; border-radius: 10px;
+  background: var(--de-accent-soft); color: var(--de-accent);
+}
+.de-drive-icon svg { width: 22px; height: 22px; }
+.de-drive-info { flex: 1; min-width: 0; }
+.de-drive-name { font-size: 14px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.de-drive-sub { font-size: 12px; color: var(--text-muted); }
+
+/* ---------- 弹窗 ---------- */
+.de-modal { padding: 20px 22px 18px; }
+.de-modal-title { margin: 0 0 4px; font-size: 17px; font-weight: 600; word-break: break-all; }
+.de-modal-sub { margin: 0 0 14px; font-size: 12.5px; color: var(--text-muted); }
+.de-modal h3 { margin: 16px 0 4px; font-size: 13px; font-weight: 600; color: var(--text-muted); }
+.de-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+.de-danger-box {
+  padding: 12px 14px; border-radius: 8px; line-height: 1.7; font-size: 13.5px;
+  background: color-mix(in srgb, #FF3B30 10%, transparent);
+  border: 1px solid color-mix(in srgb, #FF3B30 35%, transparent);
+}
+.de-btn-danger { background: #FF3B30; color: #fff; border: none; }
+.de-modal-img { display: block; max-width: 100%; max-height: 64vh; margin: 0 auto; object-fit: contain; border-radius: 6px; }
+.de-modal-frame { width: 100%; height: 68vh; border: none; border-radius: 8px; }
+.de-modal-text {
+  margin: 0; padding: 12px; max-height: 64vh; overflow: auto;
+  font-family: var(--font-monospace); font-size: 12px; line-height: 1.5;
+  white-space: pre-wrap; word-break: break-all;
+  background: var(--de-fill); border-radius: 8px;
+}
+.de-modal-facts { text-align: center; font-size: 13px; color: var(--text-muted); margin-bottom: 8px; }
+.de-clip-list { display: flex; flex-direction: column; gap: 6px; max-height: 50vh; overflow: auto; }
+.de-clip-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 8px; background: var(--de-fill); }
+.de-clip-info { flex: 1; min-width: 0; }
+.de-clip-title { font-size: 13px; font-weight: 500; }
+.de-clip-desc { font-size: 12px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.de-clip-btns { display: flex; gap: 6px; flex-shrink: 0; }
+.de-preset-row { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+.de-preset-row button {
+  padding: 4px 10px; border-radius: 6px; border: 1px solid var(--de-hairline);
+  background: transparent; font-size: 12px; cursor: pointer;
+}
+.de-preset-row button:hover { background: var(--de-fill-strong); }
+.de-rename-preview { max-height: 300px; overflow: auto; border: 1px solid var(--de-hairline); border-radius: 8px; }
+.de-rename-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.de-rename-table th {
+  position: sticky; top: 0; padding: 6px 10px; text-align: left; font-weight: 500;
+  color: var(--text-muted); background: var(--background-secondary);
+  border-bottom: 1px solid var(--de-hairline);
+}
+.de-rename-table td { padding: 5px 10px; border-bottom: 1px solid color-mix(in srgb, var(--text-normal) 5%, transparent); word-break: break-all; }
+.de-changed { color: var(--de-accent); font-weight: 600; }
+
+/* ---------- 滚动条（细、半透明、悬停加深） ---------- */
+.de-root ::-webkit-scrollbar { width: 10px; height: 10px; }
+.de-root ::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--text-normal) 18%, transparent);
+  border: 3px solid transparent; background-clip: content-box; border-radius: 999px;
+}
+.de-root ::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--text-normal) 34%, transparent); }
+.de-root ::-webkit-scrollbar-corner { background: transparent; }
+`;
