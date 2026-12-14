@@ -8,6 +8,8 @@ Browse all your drives and folders, open and preview files, compress archives, b
 
 ![Drive Opener — This PC view](screenshots/this-pc.png)
 
+![Drive Opener — File list and context menu](screenshots/file-list-context-menu.png)
+
 ## Features
 
 **📂 File Browsing**

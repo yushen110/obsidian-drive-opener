@@ -8,6 +8,8 @@
 
 ![Drive Opener — 此电脑视图](screenshots/this-pc.png)
 
+![Drive Opener — 文件列表与右键菜单](screenshots/file-list-context-menu.png)
+
 ## 功能
 
 **📂 文件浏览**
