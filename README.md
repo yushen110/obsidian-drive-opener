@@ -20,6 +20,7 @@ Browse all your drives and folders, open and preview files, compress archives, b
 - Multi-select with Ctrl+click, Shift range or rubber-band drag
 - Inline rename (F2), full keyboard navigation
 - Pinned folders, drag & drop files between folders or out to external windows
+- Progress card when copying/moving large folders (percentage, bytes done, time left) with a clear success/failure result
 
 **🗜️ Compression & Extraction**
 - Compress files/folders to ZIP or 7z

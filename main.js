@@ -17,7 +17,7 @@ const {
   readdirSync, statSync, lstatSync, existsSync, copyFileSync, renameSync, unlinkSync, rmdirSync,
   mkdirSync, readFileSync, writeFileSync, createReadStream, createWriteStream, openSync, readSync, closeSync,
 } = require('fs');
-const { join, dirname, extname, basename, resolve } = require('path');
+const { join, dirname, extname, basename, resolve, parse } = require('path');
 const { pathToFileURL } = require('url');
 const { spawn } = require('child_process');
 const os = require('os');
@@ -85,6 +85,17 @@ function formatDate(d) {
   if (!d) return '';
   const p = n => String(n).padStart(2, '0');
   return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+/** 时长格式化（进度条剩余时间 / 已耗时） */
+function formatDuration(sec) {
+  if (!isFinite(sec) || sec < 0) return '';
+  if (sec < 1) return '不到 1 秒';
+  sec = Math.ceil(sec);
+  if (sec < 60) return `${sec} 秒`;
+  if (sec < 3600) { const m = Math.floor(sec / 60), s = sec % 60; return s ? `${m} 分 ${s} 秒` : `${m} 分钟`; }
+  const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+  return m ? `${h} 小时 ${m} 分` : `${h} 小时`;
 }
 
 /* ---------- 文件类型 ---------- */
@@ -533,7 +544,7 @@ async function getAvailableDrives(force = false) {
 }
 
 /* ---------- 7-Zip ---------- */
-let _7zPath; // undefined = 未探测；null = 未安装
+let _7zPath; // 字符串 = 已找到路径；undefined/null = 尚未找到（不缓存“未安装”，下次会复查标准路径）
 const SEVEN_ZIP_STD_PATHS = [
   'C:\\Program Files\\7-Zip\\7z.exe',
   'C:\\Program Files (x86)\\7-Zip\\7z.exe',
@@ -541,7 +552,7 @@ const SEVEN_ZIP_STD_PATHS = [
 ];
 /** 同步取 7z 路径：只查标准安装位置（existsSync，零阻塞）；PATH 里的由后台探测补齐 */
 function find7zPath() {
-  if (_7zPath !== undefined) return _7zPath;
+  if (typeof _7zPath === 'string') return _7zPath;
   for (const p of SEVEN_ZIP_STD_PATHS) {
     try { if (existsSync(p)) { _7zPath = p; return _7zPath; } } catch (_) { /* 忽略 */ }
   }
@@ -549,7 +560,8 @@ function find7zPath() {
 }
 /** 后台探测 PATH 里的 7z（异步，不阻塞 UI；插件加载后调用一次） */
 function probe7zAsync() {
-  if (_7zPath) return Promise.resolve(_7zPath);
+  const std = find7zPath(); // 先查标准安装位置（PATH 里的 where 找不到，但 Program Files 里装了也算）
+  if (std) return Promise.resolve(std);
   return new Promise((resolve) => {
     let out = '';
     const ps = spawn('where', ['7z'], { windowsHide: true, timeout: 3000 });
@@ -558,7 +570,6 @@ function probe7zAsync() {
     ps.on('close', () => {
       const first = out.trim().split(/\r?\n/)[0];
       if (first && existsSync(first.trim())) _7zPath = first.trim();
-      else if (_7zPath === undefined) _7zPath = null;
       resolve(_7zPath || null);
     });
   });
@@ -620,18 +631,99 @@ function extractWithPowerShell(archivePath, outDir) {
 }
 
 /* ---------- 文件复制 / 移动 ---------- */
-/** robocopy 文件夹复制（异步不阻塞 UI，大目录比逐文件 fs 快 5~10 倍） */
-function copyDirWithRobocopy(src, dest) {
+/** 路径所在卷（同卷「移动」直接 rename、瞬间完成，不需要预扫描/进度） */
+function sameVolume(a, b) {
+  try { return parse(resolve(a)).root.toLowerCase() === parse(resolve(b)).root.toLowerCase(); }
+  catch (_) { return false; }
+}
+
+/**
+ * 异步统计文件总大小与数量（进度条的分母；跳过符号链接/目录联接，与复制语义一致）。
+ * onTick(files, bytes) 用于扫描阶段实时显示「已找到 N 个文件」。
+ */
+async function scanPathSize(root, onTick) {
+  let bytes = 0, files = 0, ticks = 0;
+  const walk = async (p) => {
+    let st;
+    try { st = await fsp.lstat(p); } catch (_) { return; }
+    if (st.isSymbolicLink()) return; // 复制也会跳过链接本身
+    if (st.isDirectory()) {
+      let names;
+      try { names = await fsp.readdir(p, { encoding: 'utf8' }); } catch (_) { return; }
+      // 分批并发：目录很大时不至于一次创建上万个 Promise
+      const CHUNK = 32;
+      for (let i = 0; i < names.length; i += CHUNK) {
+        await Promise.all(names.slice(i, i + CHUNK).map(n => walk(join(p, n))));
+      }
+    } else if (st.isFile()) {
+      bytes += st.size; files++;
+      if (onTick && (++ticks & 63) === 0) onTick(files, bytes);
+    }
+  };
+  await walk(root);
+  return { bytes, files };
+}
+
+/**
+ * robocopy 文件夹复制（异步不阻塞 UI，大目录比逐文件 fs 快 5~10 倍）。
+ * onProgress(doneBytes, doneFiles)：解析 robocopy 标准输出里的文件大小列与百分比。
+ * 输出是中文（GBK）且随系统语言变化 → 按 latin1 逐字节解析，只取 ASCII 的制表符/数字列，
+ * 不依赖状态文字（"新文件"等），不受编码和语言影响。
+ */
+function copyDirWithRobocopy(src, dest, onProgress) {
   return new Promise((resolve, reject) => {
-    // /E 含空目录 /R:1 /W:1 重试 /XJ 不跟随目录联接（防穿出源目录） /NFL /NDL /NJH /NJS 精简输出
-    const args = [src, dest, '/E', '/R:1', '/W:1', '/XJ', '/NFL', '/NDL', '/NJH', '/NJS'];
+    // /E 含空目录 /R:1 /W:1 重试 /XJ 不跟随目录联接（防穿出源目录） /NDL /NJH /NJS 精简输出
+    // /BYTES：大小列始终输出精确字节数（默认会写成 "4.7 m"）
+    // ⚠️ 不能再加 /NFL：加了就没有逐文件记录，进度无从解析
+    const args = [src, dest, '/E', '/R:1', '/W:1', '/XJ', '/NDL', '/NJH', '/NJS', '/BYTES'];
     const ps = spawn('robocopy', args, { windowsHide: true });
     let stderr = '', timedOut = false;
+    let pending = '';
+    let completedBytes = 0, completedFiles = 0;
+    let curSize = null, curPct = 0, lastEmit = 0;
+    const flushCur = () => {
+      if (curSize !== null) { completedBytes += curSize; completedFiles++; curSize = null; curPct = 0; }
+    };
+    const emit = (force = false) => {
+      if (!onProgress) return;
+      const now = Date.now();
+      if (!force && now - lastEmit < 100) return;
+      lastEmit = now;
+      const bytes = completedBytes + (curSize !== null ? curSize * Math.min(100, curPct) / 100 : 0);
+      onProgress(bytes, completedFiles);
+    };
+    const handleSeg = (seg) => {
+      if (!seg) return;
+      // 文件记录行：\t<状态>\t+ <大小>\t<完整源路径>（如 "\t    新文件    \t\t 5000000\tD:\..."）
+      const m = /^\t[^\t]*\t+\s*(\d+)\t/.exec(seg);
+      if (m) {
+        flushCur(); // 上一条没等到 100% 就来了下一条 → 视为已完成
+        curSize = Number(m[1]); curPct = 0;
+        emit();
+        return;
+      }
+      // 进度百分比段："\r 20%  "
+      const p = /^\s*(\d+)\s*%\s*$/.exec(seg);
+      if (p && curSize !== null) {
+        curPct = Number(p[1]);
+        if (curPct >= 100) flushCur();
+        emit();
+      }
+    };
+    const feed = (buf) => {
+      pending += buf.toString('latin1');
+      const parts = pending.split(/\r\n|\r|\n/);
+      pending = parts.pop(); // 最后一段可能被 chunk 截断，留到下次拼接
+      for (const seg of parts) handleSeg(seg);
+      emit();
+    };
+    ps.stdout.on('data', feed);
     ps.stderr.on('data', d => { stderr += d.toString(); });
     const timer = setTimeout(() => { timedOut = true; ps.kill(); }, 30 * 60 * 1000);
     ps.on('error', err => { clearTimeout(timer); reject(err); }); // robocopy 不存在等
     ps.on('close', (code, signal) => {
       clearTimeout(timer);
+      if (pending) { handleSeg(pending); pending = ''; }
       // robocopy 退出码 0~7 表示成功。
       // ⚠️ 被 kill / 超时时 code 为 null 而 signal 有值，必须判失败：
       //    旧写法 `err.code > 7` 对 null / 'ENOENT' 恒为 false，会把半份副本当成功，调用方随后删掉源 → 丢数据
@@ -639,14 +731,26 @@ function copyDirWithRobocopy(src, dest) {
       if (signal || code === null || code > 7) {
         return reject(new Error(`robocopy 退出码 ${code}${signal ? ` (${signal})` : ''} ${stderr.trim()}`.trim()));
       }
+      flushCur();
+      emit(true);
       resolve();
     });
   });
 }
 
-/** 异步流式复制单个文件（失败时清掉半成品） */
-function copyFileAsync(src, dest) {
+/** 异步流式复制单个文件（失败时清掉半成品）；onProgress(doneBytes, doneFiles) */
+function copyFileAsync(src, dest, onProgress) {
   return new Promise((resolve, reject) => {
+    let total = 0;
+    try { total = statSync(src).size; } catch (_) { /* 取不到大小就按 0 报 */ }
+    let copied = 0, lastEmit = 0;
+    const report = (force) => {
+      if (!onProgress) return;
+      const now = Date.now();
+      if (!force && now - lastEmit < 100) return;
+      lastEmit = now;
+      onProgress(copied, copied >= total ? 1 : 0);
+    };
     const rs = createReadStream(src);
     const ws = createWriteStream(dest);
     const fail = (err) => {
@@ -656,7 +760,8 @@ function copyFileAsync(src, dest) {
     };
     rs.on('error', fail);
     ws.on('error', fail);
-    ws.on('finish', resolve);
+    rs.on('data', chunk => { copied += chunk.length; report(false); });
+    ws.on('finish', () => { report(true); resolve(); });
     rs.pipe(ws);
   });
 }
@@ -704,28 +809,32 @@ function removeDirRecursive(dir) {
   return failed;
 }
 
-/** 复制单个路径（文件或目录）。失败必抛出，且不留半成品。 */
-async function copyPath(src, dest) {
+/** 复制单个路径（文件或目录）。失败必抛出，且不留半成品。onProgress(doneBytes, doneFiles) 可选。 */
+async function copyPath(src, dest, onProgress) {
   if (!lstatSync(src).isDirectory()) {
-    try { await copyFileAsync(src, dest); return; }
+    try { await copyFileAsync(src, dest, onProgress); return; }
     catch (_) {
       try { unlinkSync(dest); } catch (_) { /* 忽略 */ }
+      if (onProgress) onProgress(0, 0); // 流式复制可能已报过一部分，回退前先清零
       copyFileSync(src, dest); // 同步兜底，失败抛出
+      if (onProgress) { let sz = 0; try { sz = statSync(src).size; } catch (_) { /* 忽略 */ } onProgress(sz, 1); }
       return;
     }
   }
   try {
-    await copyDirWithRobocopy(src, dest);
+    await copyDirWithRobocopy(src, dest, onProgress);
   } catch (_) {
     try { removeDirRecursive(dest); } catch (_) { /* 忽略 */ } // 清掉 robocopy 的半成品再重来
-    copyDirRecursiveSync(src, dest); // 失败抛出
+    if (onProgress) onProgress(0, 0);
+    copyDirRecursiveSync(src, dest); // 失败抛出（同步期间 UI 线程被占用，进度由结束后的统计补齐）
   }
 }
 
 /** 移动单个路径：同盘 rename → 跨盘/占用时 复制+删源。删源失败会抛出（已复制但源还在）。 */
-async function movePath(src, dest) {
+async function movePath(src, dest, onProgress, onPhase) {
   try { renameSync(src, dest); return; } catch (_) { /* 跨盘符或被占用 */ }
-  await copyPath(src, dest);
+  await copyPath(src, dest, onProgress);
+  if (onPhase) { onPhase('cleanup'); await sleep(50); } // 先让「正在清理源文件」画出来，再进入同步删除
   if (lstatSync(src).isDirectory()) {
     const left = removeDirRecursive(src);
     if (left > 0) throw new Error(`已复制到目标，但源目录还有 ${left} 项未能删除（可能被占用或只读）`);
@@ -737,29 +846,80 @@ async function movePath(src, dest) {
 /**
  * 统一的「复制/移动」入口（粘贴、拖放、系统剪贴板粘贴共用）。
  * items: [{ src, name? }]；mode: 'copy' | 'move'
+ * hooks（可选）：
+ *   onScan({ files, bytes, currentName, itemIndex, itemCount })
+ *   onProgress({ doneBytes, totalBytes, doneFiles, totalFiles, currentName, itemIndex, itemCount, mode })
+ *   onPhase('cleanup', name)
  * 返回 { ok, failed: [{name, error}], skipped: [{name, reason}] }
  */
-async function transferItems(items, destDir, mode) {
+async function transferItems(items, destDir, mode, hooks = {}) {
   const result = { ok: 0, failed: [], skipped: [] };
+  const { onScan, onProgress, onPhase } = hooks;
   if (!destDir || !existsSync(destDir)) {
     for (const it of items) result.failed.push({ name: it.name || (it.src ? basename(it.src) : '未知文件'), error: '目标文件夹不存在' });
     return result;
   }
+
+  // ① 预检：源不存在 / 目标在源内部 / 剪切回原目录（空操作）在扫描前先排除
+  const jobs = [];
   for (const it of items) {
     const src = it.src;
     const label = it.name || (src ? basename(src) : '未知文件');
+    if (!src || !existsSync(src)) { result.failed.push({ name: label, error: '源文件不存在（可能已被移动或删除）' }); continue; }
+    if (isPathInside(destDir, src)) { result.skipped.push({ name: label, reason: '不能移动到它自己或它的子目录' }); continue; }
+    // 剪切回原目录 = 空操作（否则会被 safeDestPath 改名成 "xxx (1)"，原名消失）
+    if (mode === 'move' && samePath(dirname(src), destDir)) { result.skipped.push({ name: label, reason: '已在目标文件夹中' }); continue; }
+    jobs.push({ src, label, name: it.name });
+  }
+  if (!jobs.length) return result;
+
+  // ② 统计总量（进度条分母）：同盘「移动」走 rename 瞬间完成，不扫描；其余任务统计字节与文件数
+  const jobSizes = new Array(jobs.length);
+  let totalBytes = 0, totalFiles = 0;
+  for (let i = 0; i < jobs.length; i++) {
+    const job = jobs[i];
+    if (mode === 'move' && sameVolume(job.src, destDir)) { jobSizes[i] = { bytes: 0, files: 0 }; continue; }
+    const size = await scanPathSize(job.src, (files, bytes) => {
+      if (onScan) onScan({ files: totalFiles + files, bytes: totalBytes + bytes, currentName: job.label, itemIndex: i, itemCount: jobs.length });
+    });
+    jobSizes[i] = size;
+    totalBytes += size.bytes;
+    totalFiles += size.files;
+    if (onScan) onScan({ files: totalFiles, bytes: totalBytes, currentName: job.label, itemIndex: i, itemCount: jobs.length });
+  }
+
+  let baseBytes = 0, baseFiles = 0;
+  const emitProgress = (i, job, doneBytes, doneFiles) => {
+    if (!onProgress) return;
+    onProgress({
+      mode, currentName: job.label,
+      itemIndex: i, itemCount: jobs.length,
+      doneBytes: baseBytes + (doneBytes || 0),
+      doneFiles: baseFiles + (doneFiles || 0),
+      totalBytes, totalFiles,
+    });
+  };
+  emitProgress(0, jobs[0], 0, 0);
+
+  // ③ 逐个执行（dest 在循环内计算：多个同名源时 safeDestPath 的序号要能看到前一项已落盘）
+  for (let i = 0; i < jobs.length; i++) {
+    const job = jobs[i];
+    const size = jobSizes[i] || { bytes: 0, files: 0 };
     try {
-      if (!src || !existsSync(src)) { result.failed.push({ name: label, error: '源文件不存在（可能已被移动或删除）' }); continue; }
-      if (isPathInside(destDir, src)) { result.skipped.push({ name: label, reason: '不能移动到它自己或它的子目录' }); continue; }
-      // 剪切回原目录 = 空操作（否则会被 safeDestPath 改名成 "xxx (1)"，原名消失）
-      if (mode === 'move' && samePath(dirname(src), destDir)) { result.skipped.push({ name: label, reason: '已在目标文件夹中' }); continue; }
-      const dest = safeDestPath(it.name ? join(destDir, it.name) : src, destDir);
-      if (mode === 'move') await movePath(src, dest);
-      else await copyPath(src, dest);
+      const dest = safeDestPath(job.name ? join(destDir, job.name) : job.src, destDir);
+      const onItemProgress = (doneBytes, doneFiles) => emitProgress(i, job, doneBytes, doneFiles);
+      if (mode === 'move') {
+        await movePath(job.src, dest, onItemProgress, (phase) => { if (onPhase) onPhase(phase, job.label); });
+      } else {
+        await copyPath(job.src, dest, onItemProgress);
+      }
       result.ok++;
     } catch (e) {
-      result.failed.push({ name: label, error: e.message });
+      result.failed.push({ name: job.label, error: e.message });
     }
+    baseBytes += size.bytes;
+    baseFiles += size.files;
+    emitProgress(i, job, 0, 0);
   }
   return result;
 }
@@ -933,6 +1093,223 @@ const modalShell = (contentEl, title, subtitle) => {
   if (subtitle) contentEl.createEl('p', { text: subtitle, cls: 'de-modal-sub' });
   return contentEl;
 };
+
+/**
+ * 传输进度浮层（右下角卡片，沿用 .de-root 设计变量，macOS 风格）。
+ * 大文件夹复制/移动时显示百分比、当前项、已处理大小与剩余时间；
+ * 完成后明确显示「已移动/已复制 N 项到「目标」」并保留数秒，失败时红色常驻直到手动关闭。
+ */
+class TransferPanel {
+  constructor(rootEl) {
+    this.rootEl = rootEl;
+    this.mode = 'copy';
+    this.itemCount = 0;
+    this.destDir = '';
+    this.phase = 'idle'; // preparing | scanning | running | cleanup | done | failed
+    this.startedAt = 0;
+    this.totalBytes = 0;
+    this.totalFiles = 0;
+    this.doneBytes = 0;
+    this.doneFiles = 0;
+    this.itemIndex = 0;
+    this.currentName = '';
+    this._lastPaint = 0;
+    this._paintTimer = null;
+    this._autoHideTimer = null;
+    this._pending = null;
+    this._build();
+  }
+
+  _build() {
+    const el = this.el = this.rootEl.createDiv({ cls: 'de-transfer' });
+    el.setAttr('role', 'status');
+    el.setAttr('aria-live', 'polite');
+    el.style.display = 'none';
+
+    const head = el.createDiv({ cls: 'de-transfer-head' });
+    this.iconEl = head.createSpan({ cls: 'de-transfer-icon' });
+    this.titleEl = head.createDiv({ cls: 'de-transfer-title' });
+    this.pctEl = head.createDiv({ cls: 'de-transfer-pct' });
+    this.closeBtn = head.createEl('button', { cls: 'de-transfer-close', attr: { 'aria-label': '关闭', title: '关闭' } });
+    setIcon(this.closeBtn, 'x');
+    this.closeBtn.addEventListener('click', () => this.hide());
+
+    const track = el.createDiv({ cls: 'de-transfer-track' });
+    this.fillEl = track.createDiv({ cls: 'de-transfer-fill' });
+    this.detailEl = el.createDiv({ cls: 'de-transfer-detail' });
+    this.statsEl = el.createDiv({ cls: 'de-transfer-stats' });
+  }
+
+  _clearTimers() {
+    if (this._paintTimer) { clearTimeout(this._paintTimer); this._paintTimer = null; }
+    if (this._autoHideTimer) { clearTimeout(this._autoHideTimer); this._autoHideTimer = null; }
+  }
+
+  _verb() { return this.mode === 'move' ? '移动' : '复制'; }
+
+  _reset() {
+    this._clearTimers();
+    this._pending = null;
+    this.el.className = 'de-transfer';
+    this.el.style.display = '';
+    this.closeBtn.style.display = 'none';
+    this.fillEl.style.width = '0%';
+    this.pctEl.setText('');
+    this.detailEl.setText('');
+    this.detailEl.removeAttribute('title');
+    this.statsEl.setText('');
+    this.el.classList.add('is-indeterminate');
+  }
+
+  /** 开始一次新任务 */
+  start({ mode, itemCount, destDir }) {
+    this._reset();
+    this.mode = mode === 'move' ? 'move' : 'copy';
+    this.itemCount = itemCount;
+    this.destDir = destDir;
+    this.phase = 'preparing';
+    this.startedAt = Date.now();
+    this.totalBytes = 0; this.totalFiles = 0;
+    this.doneBytes = 0; this.doneFiles = 0;
+    this.itemIndex = 0; this.currentName = '';
+    setIcon(this.iconEl, this.mode === 'move' ? 'move' : 'copy');
+    this.titleEl.setText(`正在${this._verb()} ${itemCount} 项…`);
+    this.detailEl.setText('正在计算文件大小…');
+  }
+
+  /** 扫描阶段（统计总大小） */
+  scan(info) {
+    if (this.phase !== 'preparing' && this.phase !== 'scanning') return;
+    if (!this.el.isConnected) return;
+    this.phase = 'scanning';
+    this.el.classList.add('is-indeterminate');
+    this.titleEl.setText(`正在统计文件…（${this._verb()} ${this.itemCount} 项）`);
+    this.detailEl.setText(info.currentName || '');
+    this.statsEl.setText(`已找到 ${Number(info.files || 0).toLocaleString()} 个文件 · ${formatSize(info.bytes || 0)}`);
+  }
+
+  /** 复制/移动进行中（约每 100ms 重绘一次，避免刷屏） */
+  update(info) {
+    if (this.phase === 'failed' || this.phase === 'done') return;
+    this._pending = info;
+    if (this._paintTimer) return;
+    const wait = Math.max(0, 100 - (Date.now() - this._lastPaint));
+    this._paintTimer = setTimeout(() => {
+      this._paintTimer = null;
+      const p = this._pending; this._pending = null;
+      if (p) this._paint(p);
+    }, wait);
+  }
+
+  _paint(info) {
+    if (!this.el.isConnected || this.phase === 'cleanup' || this.phase === 'done' || this.phase === 'failed') return;
+    this.phase = 'running';
+    this._lastPaint = Date.now();
+    this.totalBytes = info.totalBytes || 0;
+    this.totalFiles = info.totalFiles || 0;
+    this.doneBytes = info.doneBytes || 0;
+    this.doneFiles = info.doneFiles || 0;
+    this.itemIndex = info.itemIndex || 0;
+    this.currentName = info.currentName || '';
+
+    let ratio = null;
+    if (this.totalBytes > 0) ratio = this.doneBytes / this.totalBytes;
+    else if (this.totalFiles > 0) ratio = this.doneFiles / this.totalFiles;
+    else if (this.itemCount > 0) ratio = this.itemIndex / this.itemCount;
+
+    const elapsed = (Date.now() - this.startedAt) / 1000;
+    let remainTxt = '';
+    if (ratio !== null && ratio > 0.005 && ratio < 1 && elapsed > 1) {
+      const remain = elapsed * (1 - ratio) / ratio;
+      if (isFinite(remain) && remain >= 1) remainTxt = `剩余约 ${formatDuration(remain)}`;
+    }
+
+    const multi = this.itemCount > 1;
+    this.titleEl.setText(`正在${this._verb()} ${this.itemCount} 项${multi ? `（第 ${Math.min(this.itemIndex + 1, this.itemCount)}/${this.itemCount} 项）` : ''}`);
+    this.detailEl.setText(this.currentName);
+    if (ratio === null) {
+      this.el.classList.add('is-indeterminate');
+      this.pctEl.setText('');
+    } else {
+      const pct = Math.max(0, Math.min(100, ratio * 100));
+      this.el.classList.remove('is-indeterminate');
+      this.fillEl.style.width = pct.toFixed(1) + '%';
+      this.pctEl.setText((pct >= 99.95 ? 100 : Math.floor(pct)) + '%');
+    }
+    const sizeTxt = this.totalBytes > 0
+      ? `${formatSize(this.doneBytes)} / ${formatSize(this.totalBytes)}`
+      : (this.totalFiles > 0 ? `${this.doneFiles.toLocaleString()} / ${this.totalFiles.toLocaleString()} 个文件` : '');
+    this.statsEl.setText([sizeTxt, remainTxt].filter(Boolean).join(' · '));
+  }
+
+  /** 移动任务的删源阶段 */
+  cleanup(name) {
+    if (this.phase === 'done' || this.phase === 'failed') return;
+    if (!this.el.isConnected) return;
+    this.phase = 'cleanup';
+    this.el.classList.remove('is-indeterminate');
+    this.fillEl.style.width = '100%';
+    this.pctEl.setText('100%');
+    this.titleEl.setText('正在清理源文件…');
+    this.detailEl.setText(name || this.currentName || '');
+    this.statsEl.setText('复制已完成，正在删除源文件');
+  }
+
+  /** 结束：明确显示成功/失败结果（成功 8 秒后自动收起，失败常驻直到关闭） */
+  finish(result, { mode, destDir, elapsed }) {
+    this._clearTimers();
+    this._pending = null;
+    if (!this.el.isConnected) return;
+    const verb = mode === 'move' ? '移动' : '复制';
+    const failed = result.failed || [];
+    const skipped = result.skipped || [];
+    const ok = result.ok || 0;
+    const destName = basename(destDir || '') || destDir || '';
+    const timeTxt = `耗时 ${formatDuration((elapsed || 0) / 1000)}`;
+    const skipText = skipped.length ? `${skipped.length} 项已跳过：${skipped[0].name}（${skipped[0].reason}）` : '';
+    this.detailEl.setText('');
+    this.detailEl.removeAttribute('title');
+    this.closeBtn.style.display = '';
+    this.el.classList.remove('is-indeterminate');
+
+    if (failed.length) {
+      this.phase = 'failed';
+      this.el.classList.add('is-failed');
+      setIcon(this.iconEl, 'alert-triangle');
+      this.titleEl.setText(ok ? `已${verb} ${ok} 项，但 ${failed.length} 项失败` : `${verb}失败（${failed.length} 项）`);
+      const first = failed[0];
+      const detail = first ? `${first.name}：${first.error}` : '';
+      this.detailEl.setText(detail);
+      if (detail) this.detailEl.setAttribute('title', detail);
+      this.statsEl.setText(`${timeTxt}${mode === 'move' && !ok ? ' · 源文件未删除' : ''}`);
+      this.pctEl.setText('');
+      return; // 失败结果不自动消失，等用户关闭
+    }
+
+    this.phase = 'done';
+    this.el.classList.add('is-done');
+    setIcon(this.iconEl, 'check');
+    this.fillEl.style.width = '100%';
+    this.pctEl.setText('100%');
+    if (!ok) this.titleEl.setText(skipped.length ? `已跳过 ${skipped.length} 项` : '没有可操作的项目');
+    else this.titleEl.setText(`已${verb} ${ok} 项到「${destName}」`);
+    this.detailEl.setText(skipText);
+    if (skipText) this.detailEl.setAttribute('title', skipText);
+    this.statsEl.setText(timeTxt);
+    this._autoHideTimer = setTimeout(() => { this._autoHideTimer = null; this.hide(); }, 8000);
+  }
+
+  hide() {
+    this._clearTimers();
+    this._pending = null;
+    if (this.el && this.el.isConnected) this.el.style.display = 'none';
+  }
+
+  destroy() {
+    this._clearTimers();
+    try { this.el.remove(); } catch (_) { /* 忽略 */ }
+  }
+}
 
 class ConfirmDeleteModal extends Modal {
   constructor(app, message, onConfirm) {
@@ -1340,6 +1717,8 @@ class DriveExplorerView extends ItemView {
     this._dragSourcePaths = null;
     this._listenersBound = false;
     this._lastPasteAt = 0;
+    this._transferPanel = null;   // 传输进度浮层（首次传输时创建）
+    this._transferBusy = false;   // 同一时间只允许一个复制/移动任务，防止连续粘贴重复搬运
     // 框选（rubber band）状态
     this._banding = false;
     this._bandStartY = 0;
@@ -1451,6 +1830,7 @@ class DriveExplorerView extends ItemView {
   onClose() {
     try { this._bandCancel(); } catch (_) { /* 忽略 */ }
     this.containerEl.classList.remove('de-drop-active');
+    try { if (this._transferPanel) this._transferPanel.hide(); } catch (_) { /* 忽略 */ }
     this._listenersBound = false; // 关闭后 Obsidian 会卸载 registerDomEvent/registerEvent，再打开时要重新注册
   }
 
@@ -2376,7 +2756,8 @@ class DriveExplorerView extends ItemView {
     const internal = this._dragSourcePaths && this._dragSourcePaths.size ? [...this._dragSourcePaths] : null;
     if (internal) {
       this._dragSourcePaths = null;
-      const res = await transferItems(internal.map(src => ({ src })), targetDir, isCopy ? 'copy' : 'move');
+      const res = await this.runTransfer(internal.map(src => ({ src })), targetDir, isCopy ? 'copy' : 'move');
+      if (!res) return;
       this.reportTransfer(res, isCopy ? '已复制' : '已移动', targetDir);
       this.afterFileChange();
       return;
@@ -2388,7 +2769,8 @@ class DriveExplorerView extends ItemView {
     const failed = [];
     const withSrc = items.filter(i => i.src).map(i => ({ src: i.src, name: i.name }));
     if (withSrc.length) {
-      const res = await transferItems(withSrc, targetDir, 'copy');
+      const res = await this.runTransfer(withSrc, targetDir, 'copy');
+      if (!res) return;
       ok += res.ok;
       failed.push(...res.failed);
     }
@@ -2729,7 +3111,8 @@ class DriveExplorerView extends ItemView {
 
   async pasteOsFiles(files, cut = false, destDir = this.currentPath) {
     // 资源管理器里 Ctrl+X 复制的内容带「剪切」语义 → 粘贴后删除源（与资源管理器一致）
-    const res = await transferItems(files.map(src => ({ src })), destDir, cut ? 'move' : 'copy');
+    const res = await this.runTransfer(files.map(src => ({ src })), destDir, cut ? 'move' : 'copy');
+    if (!res) return;
     this.reportTransfer(res, cut ? '已移动' : '已粘贴', destDir);
     this.afterFileChange();
   }
@@ -2737,7 +3120,8 @@ class DriveExplorerView extends ItemView {
   async pasteClipboardItem(item, destDir = this.currentPath) {
     if (this.showingDriveSelector || !destDir) { new Notice('请先打开一个文件夹再粘贴'); return; }
     const cut = item.action === 'cut';
-    const res = await transferItems(item.sources.map(src => ({ src })), destDir, cut ? 'move' : 'copy');
+    const res = await this.runTransfer(item.sources.map(src => ({ src })), destDir, cut ? 'move' : 'copy');
+    if (!res) return;
     // 剪切条目只有全部成功才消费，失败时保留以便重试（防丢源）
     if (cut && !res.failed.length && !res.skipped.length) fileClipboard.remove(item);
     this.reportTransfer(res, cut ? '已移动' : '已粘贴', destDir);
@@ -2745,6 +3129,44 @@ class DriveExplorerView extends ItemView {
   }
 
   showPasteMenu() { new PasteSelectModal(this.app, this).open(); }
+
+  /** 传输进度浮层（挂在视图右下角；视图重建后自动重新创建） */
+  getTransferPanel() {
+    if (!this._transferPanel || !this._transferPanel.el.isConnected) {
+      this._transferPanel = new TransferPanel(this.rootEl);
+    }
+    return this._transferPanel;
+  }
+
+  /**
+   * 带进度条的复制/移动统一入口（粘贴、拖放、系统剪贴板共用）。
+   * 同一时间只跑一个任务：传输进行中再按 Ctrl+V 不会重复启动（避免同一个大文件夹被搬多次）。
+   * 返回 transferItems 的结果；正在传输中则返回 null。
+   */
+  async runTransfer(items, destDir, mode) {
+    if (!items || !items.length) return transferItems(items, destDir, mode);
+    if (this._transferBusy) { new Notice('正在传输文件，请等待当前操作完成'); return null; }
+    if (!destDir || !existsSync(destDir)) return transferItems(items, destDir, mode);
+    this._transferBusy = true;
+    const panel = this.getTransferPanel();
+    const startedAt = Date.now();
+    panel.start({ mode, itemCount: items.length, destDir });
+    try {
+      const res = await transferItems(items, destDir, mode, {
+        onScan: (info) => panel.scan(info),
+        onProgress: (info) => panel.update(info),
+        onPhase: (_phase, name) => panel.cleanup(name),
+      });
+      panel.finish(res, { mode, destDir, elapsed: Date.now() - startedAt });
+      return res;
+    } catch (err) {
+      const res = { ok: 0, failed: [{ name: basename(destDir) || destDir, error: err.message || String(err) }], skipped: [] };
+      panel.finish(res, { mode, destDir, elapsed: Date.now() - startedAt });
+      return res;
+    } finally {
+      this._transferBusy = false;
+    }
+  }
 
   reportTransfer(res, verb, destDir) {
     if (res.failed.length) new Notice(`${res.failed.length} 项失败：${res.failed.slice(0, 3).map(f => `${f.name}（${f.error}）`).join('；')}`, 8000);
@@ -3091,7 +3513,7 @@ const CSS = `
   --de-bar: color-mix(in srgb, var(--background-secondary) 62%, var(--background-primary));
   --de-icon-page: #fff;
   --de-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, sans-serif;
-  display: flex; flex-direction: column; height: 100%; min-height: 0;
+  display: flex; flex-direction: column; height: 100%; min-height: 0; position: relative;
   font-family: var(--de-font); font-size: 13px; color: var(--text-normal);
   background: var(--background-primary);
 }
@@ -3335,6 +3757,65 @@ const CSS = `
   font-size: 11.5px; color: var(--text-faint);
   background: var(--de-bar); border-top: 1px solid var(--de-hairline);
 }
+
+/* ---------- 传输进度浮层（复制 / 移动大文件夹） ---------- */
+.de-transfer {
+  position: absolute; right: 16px; bottom: 36px; z-index: 60;
+  width: 320px; max-width: calc(100% - 32px);
+  padding: 12px 14px 11px; border-radius: 12px;
+  background: color-mix(in srgb, var(--background-secondary) 88%, var(--background-primary));
+  border: 1px solid var(--de-hairline);
+  box-shadow: 0 12px 32px rgba(0,0,0,0.22), 0 2px 6px rgba(0,0,0,0.10);
+  -webkit-backdrop-filter: blur(18px); backdrop-filter: blur(18px);
+  animation: de-transfer-in 160ms ease;
+}
+@keyframes de-transfer-in {
+  from { opacity: 0; transform: translateY(8px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+.de-transfer-head { display: flex; align-items: center; gap: 7px; }
+.de-transfer-icon { display: inline-flex; flex-shrink: 0; color: var(--de-accent); }
+.de-transfer-icon svg { width: 15px; height: 15px; }
+.de-transfer-title { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.de-transfer-pct { flex-shrink: 0; font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums; }
+.de-transfer-close {
+  display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+  width: 20px; height: 20px; padding: 0; margin: -2px -4px -2px 0;
+  border: none; border-radius: 50%; background: transparent; color: var(--text-muted); cursor: pointer;
+}
+.de-transfer-close svg { width: 13px; height: 13px; }
+.de-transfer-close:hover { background: var(--de-fill-strong); color: var(--text-normal); }
+.de-transfer-track {
+  position: relative; height: 6px; margin: 10px 0 8px;
+  border-radius: 999px; background: var(--de-fill-strong); overflow: hidden;
+}
+.de-transfer-fill {
+  height: 100%; width: 0; border-radius: 999px; background: var(--de-accent);
+  transition: width 180ms ease, background 160ms ease;
+}
+.de-transfer.is-indeterminate .de-transfer-fill {
+  width: 38% !important; animation: de-transfer-slide 1.2s ease-in-out infinite;
+}
+@keyframes de-transfer-slide {
+  from { transform: translateX(-110%); }
+  to { transform: translateX(280%); }
+}
+.de-transfer-detail {
+  font-size: 12px; color: var(--text-normal);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.de-transfer-detail:empty { display: none; }
+.de-transfer-stats {
+  margin-top: 3px; font-size: 11.5px; color: var(--text-faint);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.de-transfer.is-done .de-transfer-icon { color: #30D158; }
+.de-transfer.is-done .de-transfer-fill { background: #30D158; }
+.de-transfer.is-failed { border-color: color-mix(in srgb, #FF3B30 45%, var(--de-hairline)); }
+.de-transfer.is-failed .de-transfer-icon { color: #FF3B30; }
+.de-transfer.is-failed .de-transfer-fill { background: #FF3B30; }
+.de-transfer.is-failed .de-transfer-detail { color: var(--text-error); }
 
 /* ---------- 此电脑 ---------- */
 .de-home { padding: 28px 32px 40px; max-width: 960px; }
